@@ -15,6 +15,7 @@
 // DocumentViewport (Phase 1.3).
 // ============================================================================
 
+#include "ContainerFile.h"
 #include "Page.h"
 #include "../pdf/PdfProvider.h"
 #include "../ui/sidebars/LinkOutlineEntry.h"
@@ -120,6 +121,11 @@ struct PdfSource {
     QString relativePath;       ///< Path relative to the bundle dir (portable .snbx)
     QString hash;               ///< SHA-256 of first 1MB ("sha256:...") of the original PDF
     qint64 size = 0;            ///< File size in bytes of the original PDF
+    int pageCount = 0;          ///< Page count of the original (never the bundled mini-PDF).
+                                ///< 0 = unknown, which is what pre-"pages" documents carry.
+                                ///< Sanity-checks a file whose bytes have drifted: a rewrite
+                                ///< that kept every page is safe to keep using, a document
+                                ///< that gained or lost pages would misplace annotations.
     bool bundled = false;       ///< True if materialized into the bundle (mini-PDF)
     QString bundledFile;        ///< Relative path of the bundled mini-PDF (when bundled)
     QHash<int,int> pageMap;     ///< Original PDF page -> bundled-file page (when bundled)
@@ -131,6 +137,11 @@ enum class PdfSourceHealthStatus {
     AvailableExternal,
     AvailableRelative,
     AvailableBundled,
+    /// The file no longer matches its stored fingerprint but still has the page
+    /// count the notebook expects, so it is used anyway. Advisory, not a repair
+    /// state: re-saving a PDF in another app rewrites its metadata without
+    /// touching a single page.
+    AvailableUpdated,
     PartialBundled,
     Missing,
     Unreadable,
@@ -645,14 +656,6 @@ public:
     bool savePageOcr(const QString& uuid, const Page* page);
     
     /**
-     * @brief Load OCR data for a page from its .ocr.json sidecar file.
-     * @param page Page to populate with OCR data.
-     * @param uuid Page UUID (used to construct the file path).
-     * @return True if loaded, false if file doesn't exist or parse error.
-     */
-    bool loadPageOcr(Page* page, const QString& uuid) const;
-    
-    /**
      * @brief Save OCR data for an edgeless tile to its .ocr.json sidecar file.
      * @param coord Tile coordinate.
      * @return True if saved.
@@ -660,16 +663,14 @@ public:
     bool saveTileOcr(TileCoord coord);
     
     /**
-     * @brief Load OCR data for an edgeless tile from its .ocr.json sidecar file.
-     * @param tile Tile Page to populate.
-     * @param coord Tile coordinate.
-     * @return True if loaded.
+     * @brief Set a page's or tile's OCR data from its parsed sidecar file.
+     * @param root The sidecar's JSON; empty leaves the page as it is.
      */
-    bool loadTileOcr(Page* tile, TileCoord coord) const;
+    static void applyOcrSidecar(Page* page, const QJsonObject& root);
     
     /**
      * @brief Create OcrTextObjects on a page from its ocrTextBlocks.
-     * Called after loadPageOcr/loadTileOcr to materialize the derived cache.
+     * Called after applyOcrSidecar to materialize the derived cache.
      * Objects are created with visible = false (Show Text defaults to OFF).
      */
     void materializeOcrTextObjects(Page* page) const;
@@ -1190,12 +1191,53 @@ public:
     int notebookPageCountForSource(const QString& sourceId) const;
 
     /**
-     * @brief Locate a moved source without changing its stored identity.
+     * @brief Highest original PDF page number any page references for a source.
+     * @param sourceId Empty for the primary source.
+     * @return -1 when no page references the source.
      *
-     * When a hash/size is stored the candidate must match. Legacy hashless sources
-     * establish their identity from the first successfully located file.
+     * Used to sanity-check a candidate whose identity is unknown: every
+     * referenced page must exist in it.
      */
-    bool locateSource(const QString& sourceId, const QString& newPath);
+    int maxReferencedOriginalPage(const QString& sourceId) const;
+
+    /**
+     * @brief What a candidate file is, relative to a source's stored identity.
+     *
+     * Separated from locateSource() so callers can explain a refusal instead of
+     * reporting one undifferentiated failure.
+     */
+    struct SourceCandidateProbe {
+        enum class Result {
+            Match,          ///< Identity matches, or the source is hashless
+            Mismatch,       ///< Opens fine as a PDF but is not the stored file
+            Unreadable,     ///< Cannot be hashed or cannot be opened as a PDF
+            InvalidTarget   ///< No such source, empty path, or no PDF backend
+        };
+        Result result = Result::InvalidTarget;
+        QString hash;        ///< Candidate's fingerprint (empty when unreadable)
+        qint64 size = 0;     ///< Candidate's size in bytes
+        int pageCount = 0;   ///< Candidate's page count
+    };
+
+    /**
+     * @brief Inspect a candidate file without changing anything.
+     * @param sourceId Empty for the primary source.
+     */
+    SourceCandidateProbe probeSourceCandidate(const QString& sourceId,
+                                              const QString& path) const;
+
+    /**
+     * @brief Point a source at a different file on disk.
+     * @param acceptMismatch Adopt the candidate even when it fails verification,
+     *        rewriting the stored hash/size/pageCount to match it.
+     *
+     * A stored identity is otherwise enforced, and legacy hashless sources
+     * establish theirs from the first successfully located file. Overriding is
+     * the only way to re-anchor a source whose file has been rewritten, since
+     * verification alone can never accept the new bytes.
+     */
+    bool locateSource(const QString& sourceId, const QString& newPath,
+                      bool acceptMismatch = false);
 
     /**
      * @brief Clear cached runtime resolution so the next health query retries a source.
@@ -1233,8 +1275,11 @@ public:
      * If a source with a matching non-empty hash and size already exists, its id is
      * returned and no new source is added. Otherwise a new source with a fresh UUID
      * is appended.
+     *
+     * @param pageCount Page count of the original file, or 0 when unknown.
      */
-    QString registerSource(const QString& path, const QString& hash, qint64 size, bool bundled = false);
+    QString registerSource(const QString& path, const QString& hash, qint64 size,
+                           bool bundled = false, int pageCount = 0);
 
     /**
      * @brief Ids of sources not referenced by any page (candidates for cleanup).
@@ -1347,6 +1392,16 @@ public:
      * imported at runtime. Used by multi-source export and search.
      */
     bool pdfBindingForNotebookPage(int notebookPageIndex, QString& outSourceId, int& outPdfPage) const;
+
+    /**
+     * @brief Like pdfBindingForNotebookPage(), but never loads the page.
+     *
+     * A page in memory answers from its live fields; any other page from the
+     * manifest maps (the same ones loading a pristine PDF page reads). Use it
+     * to walk every page of a large notebook (search snapshots) without
+     * loading each page, and its images, from disk.
+     */
+    bool pdfBindingWithoutLoading(int notebookPageIndex, QString& outSourceId, int& outPdfPage) const;
 
     /**
      * @brief Find the notebook page displaying a given source's original PDF page.
@@ -1491,6 +1546,7 @@ public:
      * avoiding O(n) iterations through potentially thousands of pages.
      */
     QVector<int> loadedPageIndices() const;
+    int loadedPageCount() const { return int(m_loadedPages.size()); }
     
     /**
      * @brief Get the UUID of a page by index.
@@ -1551,6 +1607,34 @@ public:
      * Loads from pages/{uuid}.json file.
      */
     bool loadPageFromDisk(int index) const;
+    
+    // ===== Loading in the background (R4 Task 4.1) =====
+    
+    enum class Adoption {
+        Loaded,
+        Outdated,  ///< In memory by now, gone, or the bundle was written since: ask again
+        Failed,    ///< As the synchronous load would have; no use trying again
+    };
+    
+    /// What ContainerFile::read() needs, on any thread.
+    ContainerRequest pageRequest(int index) const;
+    ContainerRequest tileRequest(TileCoord coord) const;
+    
+    /**
+     * @brief Take in a page or tile read elsewhere.
+     *
+     * Never replaces content in memory, nor brings back an old state of it:
+     * anything edited since the request was in memory, and has either stayed
+     * there or was written, which counts.
+     */
+    Adoption adopt(const ContainerRequest& request, ContainerFile&& file);
+    
+    /// Whether page() would read a file now. False for loaded pages and for PDF
+    /// pages nothing was added to, which are made from the manifest.
+    bool pageNeedsFile(int index) const;
+    
+    /// Whether the page shows a PDF page, without loading it.
+    bool isPdfPageAt(int index) const;
     
     /**
      * @brief Save a single page to disk.
@@ -1889,6 +1973,9 @@ private:
     mutable std::map<QString, qint64> m_pdfProviderPathModifiedTimes;
     mutable QSet<QString> m_pdfProvidersUsingBundled;
     mutable QSet<QString> m_pdfProvidersUsingRelative;
+    /// Sources currently open from a file that failed identity verification but
+    /// passed the page-count check. Reported as AvailableUpdated.
+    mutable QSet<QString> m_pdfSourceDrifted;
     mutable std::map<QString, PdfSourceHealthStatus> m_pdfSourceFailures;
     QSet<QString> m_undoRetainedPdfSourceIds;
 
@@ -1912,8 +1999,13 @@ private:
         PdfSourceHealthStatus failureStatus = PdfSourceHealthStatus::Missing;
         bool bundled = false;
         bool relative = false;
+        bool drifted = false;  ///< Accepted despite failing identity verification
     };
     PdfSourceOpenResult openBestPdfSourceCandidate(const PdfSource& source) const;
+    /// Record a source's original page count once it is known. A refinement of
+    /// cached knowledge rather than a user edit, so it does not mark the
+    /// document modified; it persists only if the document is saved anyway.
+    void rememberSourcePageCount(const QString& registryId, int count) const;
     void cachePdfProviderPath(const QString& registryId, const QString& path) const;
     bool cachedPdfProviderPathIsCurrent(const QString& registryId) const;
     void clearCachedPdfProvider(const QString& registryId) const;
@@ -2008,6 +2100,7 @@ private:
     
     // ===== Tile Persistence (Phase E5) =====
     QString m_bundlePath;                           ///< Path to .snb bundle directory
+    quint64 m_bundleWrites = 0;                     ///< Changes with every write to it, see adopt()
     mutable std::set<TileCoord> m_tileIndex;        ///< All tile coords that exist on disk (mutable for lazy-load failure cleanup)
     mutable std::set<TileCoord> m_dirtyTiles;       ///< Tiles modified since last save
     std::set<TileCoord> m_deletedTiles;             ///< Tiles to delete from disk on next save
@@ -2075,6 +2168,10 @@ private:
      * May be slow with many evicted tiles, but ensures data consistency.
      */
     void loadAllEvictedTiles();
+    
+    /// Second half of loading (see ContainerFile): puts the container in memory.
+    bool adoptPage(int index, ContainerFile&& file) const;
+    bool adoptTile(TileCoord coord, ContainerFile&& file) const;
     
     /**
      * @brief Create a new page with document defaults applied.

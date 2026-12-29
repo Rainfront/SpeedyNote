@@ -20,6 +20,8 @@
 #include <QPixmap>
 #include <QtMath>
 
+#include <atomic>
+
 /**
  * @brief A single vector layer containing strokes.
  * 
@@ -102,6 +104,71 @@ public:
     }
     
     /**
+     * @brief Insert a stroke at a draw-order slot (clamped to the valid range).
+     * @param index Position in the stroke list; 0 is the bottom of the layer.
+     * @param stroke The stroke to insert.
+     *
+     * Undo/redo of the partial eraser uses this to put strokes back exactly
+     * where they were. The cache is patched over the stroke's bounds, because
+     * unlike addStroke() the stroke may sit underneath strokes already drawn.
+     */
+    void insertStroke(int index, const VectorStroke& stroke) {
+        index = qBound(0, index, static_cast<int>(m_strokes.size()));
+        if (index == m_strokes.size()) {
+            addStroke(stroke);
+            return;
+        }
+        m_strokes.insert(index, stroke);
+        patchCacheAfterRemoval(stroke.boundingBox);
+    }
+    
+    /**
+     * @brief Replace a stroke with zero or more fragments, in place.
+     * @param strokeId ID of the stroke to replace.
+     * @param replacements Fragments that take its place (may be empty).
+     * @param dirtyHint Optional region (layer coords) outside of which the
+     *        replacement renders identically to the original. Pass
+     *        VectorStroke's `changedBounds` from the cut; the cache patch is
+     *        then limited to it instead of the whole stroke's bounds, which
+     *        matters for long strokes where a small cut would otherwise
+     *        repaint everything the stroke ever touched. A null hint means
+     *        "unknown", and patches the full bounds.
+     * @return True if the stroke was found and replaced.
+     *
+     * Used by the partial eraser. Inserting the fragments at the original index
+     * keeps drawing order intact: appending them at the end would lift a cut
+     * stroke above everything drawn after it, which shows up when strokes
+     * overlap in different colours.
+     */
+    bool replaceStroke(const QString& strokeId, const QVector<VectorStroke>& replacements,
+                       const QRectF& dirtyHint = QRectF()) {
+        for (int i = 0; i < m_strokes.size(); ++i) {
+            if (m_strokes[i].id != strokeId) {
+                continue;
+            }
+            QRectF affected = m_strokes[i].boundingBox;
+            m_strokes.removeAt(i);
+            for (int j = 0; j < replacements.size(); ++j) {
+                affected = affected.united(replacements[j].boundingBox);
+                m_strokes.insert(i + j, replacements[j]);
+            }
+            if (!dirtyHint.isNull()) {
+                // A hint that misses the stroke entirely is wrong; ignore it
+                // rather than risk leaving a stale cache.
+                const QRectF limited = affected.intersected(dirtyHint);
+                if (!limited.isEmpty()) {
+                    affected = limited;
+                }
+            }
+            // Clears `affected` and re-renders every stroke overlapping it, so
+            // both the fragments coming in and the ink cut away are handled.
+            patchCacheAfterRemoval(affected);
+            return true;
+        }
+        return false;
+    }
+    
+    /**
      * @brief Get all strokes (const reference).
      * @return Vector of strokes in this layer.
      */
@@ -122,6 +189,21 @@ public:
      * @brief Check if layer has any strokes.
      */
     bool isEmpty() const { return m_strokes.isEmpty(); }
+
+    /**
+     * @brief Identifies the stroke content, for caches kept outside the layer.
+     *
+     * Never repeats in the process: two layers have the same revision only if
+     * one is an unmodified copy of the other, so a cache entry with a matching
+     * revision is current even if the layer's address was reused. It changes
+     * wherever the pixmap caches below are told about a change, so code that
+     * edits strokes() directly has to report it as it always had to.
+     */
+    quint64 revision() const { return m_revision; }
+
+    /// Tells this layer from every other one there has been. Its address does
+    /// not: a page that is loaded may get the memory of one that was let go.
+    quint64 instance() const { return m_instance; }
     
     /**
      * @brief Clear all strokes from this layer.
@@ -136,13 +218,35 @@ public:
     /**
      * @brief Find all strokes that contain a given point (for eraser).
      * @param pt The point to test.
-     * @param tolerance Additional radius around the point.
+     * @param radius Eraser radius, measured to the stroke centre line.
      * @return List of stroke IDs that contain the point.
      */
-    QVector<QString> strokesAtPoint(const QPointF& pt, qreal tolerance) const {
+    QVector<QString> strokesAtPoint(const QPointF& pt, qreal radius) const {
         QVector<QString> result;
         for (const auto& stroke : m_strokes) {
-            if (stroke.containsPoint(pt, tolerance)) {
+            if (stroke.containsPoint(pt, radius)) {
+                result.append(stroke.id);
+            }
+        }
+        return result;
+    }
+    
+    /**
+     * @brief Find all strokes an eraser disc swept from `a` to `b` touches.
+     *
+     * Covers the gap left by sampling: EraserController::eraseAt() only sees discrete pointer
+     * positions, so a fast swipe would otherwise skip strokes it visibly
+     * crossed. See VectorStroke::intersectsEraserSweep().
+     *
+     * @param a Start of the eraser motion path.
+     * @param b End of the eraser motion path.
+     * @param radius Eraser radius, measured to the stroke centre line.
+     * @return List of stroke IDs touched by the swept disc.
+     */
+    QVector<QString> strokesInEraserSweep(const QPointF& a, const QPointF& b, qreal radius) const {
+        QVector<QString> result;
+        for (const auto& stroke : m_strokes) {
+            if (stroke.intersectsEraserSweep(a, b, radius)) {
                 result.append(stroke.id);
             }
         }
@@ -166,6 +270,12 @@ public:
     
     // ===== Rendering =====
     
+    /// Number of interpolated points to insert between each pair of stored points.
+    /// Higher values produce smoother curves at high zoom, at the cost of more
+    /// polygon vertices (which are cached, so the per-frame cost is zero).
+    /// 4 subdivisions keeps segments under ~4 screen pixels at 10x zoom.
+    static constexpr int CURVE_SUBDIVISIONS = 4;
+
     /**
      * @brief Result of building a stroke polygon.
      * 
@@ -451,9 +561,11 @@ public:
     /**
      * @brief Deserialize layer from JSON.
      * @param obj JSON object containing layer data.
+     * @param points Read before, see VectorStroke::fromJson().
      * @return VectorLayer with values from JSON.
      */
-    static VectorLayer fromJson(const QJsonObject& obj) {
+    static VectorLayer fromJson(const QJsonObject& obj,
+                                QVector<QVector<StrokePoint>>* points = nullptr) {
         VectorLayer layer;
         layer.id = obj["id"].toString();
         layer.name = obj["name"].toString("Layer");
@@ -468,7 +580,7 @@ public:
         
         QJsonArray strokesArray = obj["strokes"].toArray();
         for (const auto& val : strokesArray) {
-            layer.m_strokes.append(VectorStroke::fromJson(val.toObject()));
+            layer.m_strokes.append(VectorStroke::fromJson(val.toObject(), points));
         }
         
         return layer;
@@ -562,6 +674,7 @@ public:
      * Used by removeStroke() and clear(). addStroke() uses incremental updates instead.
      */
     void invalidateStrokeCache() {
+        m_revision = nextRevision();
         m_strokeCacheDirty = true;
         m_pendingStrokeStart = -1;  // Incremental update no longer possible
         // The focus cache is sourced from the same stroke list, so any
@@ -704,16 +817,19 @@ public:
         // to (zoom * dpr) by rebuildFocusCache, so the focus painter operates
         // in page/tile-local logical coordinates after a single
         // translate(-m_focusRect.topLeft()).
-        const QRectF clearRect = m_focusRect.intersected(removedBounds);
+        //
+        // The rect is grown by CACHE_PATCH_MARGIN: clearing an antialiased
+        // rect bleeds past its edge, and the redraw clip stops at the edge, so
+        // an exact-size patch leaves a background-coloured hairline at the
+        // boundary. The margin is intentionally not intersected with
+        // m_focusRect - the pixmap clips the overhang for us, and clipping
+        // here would reintroduce the seam at the focus rect's own edge.
+        const qreal margin = patchMargin(m_focusZoom * m_focusDpr);
+        const QRectF patchRect =
+            removedBounds.adjusted(-margin, -margin, margin, margin);
         QPainter p(&m_focusCache);
         beginFocusPainter(p);  // antialias + page-local coords
-        p.setCompositionMode(QPainter::CompositionMode_Clear);
-        p.fillRect(clearRect, Qt::transparent);
-        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        p.setClipRect(clearRect);
-        for (const auto& s : m_strokes) {
-            if (s.boundingBox.intersects(clearRect)) renderStroke(p, s);
-        }
+        clearAndRepaintPatch(p, patchRect);
     }
     
     /**
@@ -793,7 +909,7 @@ public:
         // renderStroke mutates pen/brush on the outer painter and never
         // restores them. Without this save/restore, the last drawn stroke's
         // brush leaks out and any later drawRect (e.g. the per-page border in
-        // DocumentViewport::renderPage) fills its area with the leaked color.
+        // QPainterCanvasRenderer::drawPage) fills its area with the leaked color.
         painter.save();
         painter.setRenderHint(QPainter::Antialiasing, true);
         for (const VectorStroke& stroke : m_strokes) {
@@ -933,14 +1049,15 @@ public:
 
 private:
     QVector<VectorStroke> m_strokes;  ///< All strokes in this layer
+
+    static quint64 nextRevision() {
+        static std::atomic<quint64> last{0};  // layers also load on worker threads
+        return ++last;
+    }
+    quint64 m_revision = nextRevision();  ///< See revision()
+    quint64 m_instance = nextRevision();  ///< See instance()
     
     // ===== Curve Smoothing =====
-    
-    /// Number of interpolated points to insert between each pair of stored points.
-    /// Higher values produce smoother curves at high zoom, at the cost of more
-    /// polygon vertices (which are cached, so the per-frame cost is zero).
-    /// 4 subdivisions keeps segments under ~4 screen pixels at 10x zoom.
-    static constexpr int CURVE_SUBDIVISIONS = 4;
     
     /**
      * @brief Subdivide stroke points using uniform Catmull-Rom interpolation.
@@ -1052,6 +1169,7 @@ private:
      * stays dirty — the new stroke will be included in the next full rebuild.
      */
     void markStrokePending() {
+        m_revision = nextRevision();
         if (!m_strokeCacheDirty && !m_strokeCache.isNull()) {
             // Cache is valid — mark for incremental update
             if (m_pendingStrokeStart < 0) {
@@ -1084,6 +1202,59 @@ private:
     }
     
     /**
+     * @brief How far the clear-and-redraw patch reaches past the changed
+     *        bounds: the minimum margin, in logical units and in cache pixels
+     *        (see patchMargin()).
+     *
+     * A patch clears a rectangle and then redraws the strokes inside a clip of
+     * the same rectangle. Without this margin the two edges land on the same
+     * fractional device pixel: the clear (antialiased in the focus path) bleeds
+     * half a pixel outwards while the clip cuts the redraw at the exact edge,
+     * leaving a 1-pixel line of background behind - the "thin white ring" seen
+     * around the erased area. Growing both the clear and the clip keeps them
+     * consistent: at the new boundary the cleared+redrawn pixels equal the
+     * untouched originals, so the seam has nothing to show.
+     */
+    static constexpr qreal CACHE_PATCH_MARGIN = 2.0;
+
+    /**
+     * @brief The patch margin in logical units for a cache of the given scale.
+     * @param pixelsPerUnit Cache pixels per logical unit (zoom * dpr / divisor).
+     *
+     * The seam is a cache-pixel effect, so the margin must cover at least
+     * CACHE_PATCH_MARGIN cache pixels. A fixed 2-unit margin is 0.5 pixel at
+     * 0.25x, where the seam comes back on zoomed-out pages, so the margin
+     * grows as the cache gets coarser. It never drops below
+     * CACHE_PATCH_MARGIN units, which is the margin the seam fix was
+     * verified with at high zoom.
+     */
+    static qreal patchMargin(qreal pixelsPerUnit) {
+        return qMax(CACHE_PATCH_MARGIN, CACHE_PATCH_MARGIN / qMax(pixelsPerUnit, 0.01));
+    }
+
+    /**
+     * @brief Clear `rect` and redraw every stroke crossing it, without AA bleed.
+     *
+     * Shared by the capped and focus caches so the two cannot drift apart.
+     */
+    void clearAndRepaintPatch(QPainter& p, const QRectF& rect) const {
+        // Clearing must be aliased: an antialiased fillRect covers partial
+        // pixels just outside `rect`, and those are never redrawn because the
+        // clip below stops at the edge.
+        const bool hadAA = p.testRenderHint(QPainter::Antialiasing);
+        p.setRenderHint(QPainter::Antialiasing, false);
+        p.setCompositionMode(QPainter::CompositionMode_Clear);
+        p.fillRect(rect, Qt::transparent);
+        p.setRenderHint(QPainter::Antialiasing, hadAA);
+
+        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        p.setClipRect(rect);
+        for (const auto& s : m_strokes) {
+            if (s.boundingBox.intersects(rect)) renderStroke(p, s);
+        }
+    }
+
+    /**
      * @brief Render pending strokes incrementally to the existing cache.
      * 
      * Called by ensureStrokeCacheValid() when the cache is valid but has
@@ -1114,6 +1285,7 @@ private:
      * Falls back to full invalidation if the cache is already dirty.
      */
     void patchCacheAfterRemoval(const QRectF& removedBounds) {
+        m_revision = nextRevision();
         // Patch (or invalidate) the focus cache regardless of capped-cache
         // state - the two caches are independent.
         patchFocusCacheAfterRemoval(removedBounds);
@@ -1131,22 +1303,15 @@ private:
         
         QPainter cachePainter(&m_strokeCache);
         applyCachePainterScale(cachePainter, m_cacheZoom * m_cacheDpr / m_cacheDivisor);
-        
-        // Step 1: Clear the removed stroke's bounding box
-        cachePainter.setCompositionMode(QPainter::CompositionMode_Clear);
-        cachePainter.fillRect(removedBounds, Qt::transparent);
-        
-        // Step 2: Re-render overlapping strokes within the cleared region.
-        // Clip to the cleared rect so we don't double-paint outside it.
-        cachePainter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        cachePainter.setClipRect(removedBounds);
+
+        // Grow the patched rect for the same reason as the focus cache: a
+        // clear that lands on a fractional device pixel and a redraw clipped to
+        // the same edge cannot line up, and the mismatch shows as a hairline.
         cachePainter.setRenderHint(QPainter::Antialiasing, true);
-        
-        for (const auto& stroke : m_strokes) {
-            if (stroke.boundingBox.intersects(removedBounds)) {
-                renderStroke(cachePainter, stroke);
-            }
-        }
+        const qreal margin = patchMargin(m_cacheZoom * m_cacheDpr / m_cacheDivisor);
+        const QRectF patchRect =
+            removedBounds.adjusted(-margin, -margin, margin, margin);
+        clearAndRepaintPatch(cachePainter, patchRect);
     }
     
     /**

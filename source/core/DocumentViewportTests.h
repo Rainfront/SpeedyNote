@@ -7,7 +7,15 @@
 
 #pragma once
 
+#include "../viewport/CpuCanvas.h"
 #include "DocumentViewport.h"
+#include "../viewport/tools/PenController.h"
+#include "../viewport/tools/EraserController.h"
+#include "../viewport/tools/LassoController.h"
+#include "../viewport/tools/ObjectSelectController.h"
+#include "../viewport/tools/TextBoxController.h"
+#include "../viewport/tools/LinkController.h"
+#include "../viewport/tools/HighlighterController.h"
 #include "DarkModeUtils.h"
 #include "Document.h"
 #include "ObjectConstraints.h"
@@ -17,6 +25,8 @@
 #include "../objects/OcrTextObject.h"
 #include "../ui/banners/MissingPdfBanner.h"
 #include "../ui/panels/InlineTextBoxEditor.h"
+#include "../pdf/PdfTileCache.h"
+#include "../pdf/PdfTileTests.h"  // writeSyntheticPdf()
 #include "../ui/panels/LinkObjectBar.h"
 #include "../ui/panels/TextBoxFormatBar.h"
 #include "../ui/widgets/ActionBarButton.h"
@@ -383,27 +393,569 @@ public:
         return true;
     }
     
+    // ===== R2 PDF tiles in a real viewport =====
+
+    /// Every visible PDF page's tile plan is complete (lookup only, queues nothing).
+    static bool pdfVisibleComplete(DocumentViewport& vp) {
+        for (int pageIndex : vp.visiblePages()) {
+            const Page* page = vp.m_document->page(pageIndex);
+            PdfPageRef ref;
+            qreal scale = 0.0;
+            qreal deviceScale = 0.0;
+            QRectF visible;
+            if (!vp.pdfPlanInputs(page, pageIndex, &ref, &scale, &visible, &deviceScale)) {
+                if (ref.pending) {
+                    return false;  // its size is still being read
+                }
+                continue;
+            }
+            if (!PdfTileCache::instance().planPage(vp.pdfRequesterId(), ref, scale, vp.pdfTileStyle(),
+                                                    visible, PdfTileCache::RequestPolicy::None).complete) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Repaint (as tilesReady would) until complete.
+    static bool waitPdfComplete(DocumentViewport& vp, int timeoutMs) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pdfVisibleComplete(vp)) {
+            if (timer.elapsed() > timeoutMs) {
+                return false;
+            }
+            vp.grab();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        return true;
+    }
+
+    /// Text-like pixels: near-black on a light page, near-white on a dark one.
+    static int inkPixels(const QImage& image, bool dark) {
+        int count = 0;
+        for (int y = 0; y < image.height(); y += 2) {
+            for (int x = 0; x < image.width(); x += 2) {
+                const int g = qGray(image.pixel(x, y));
+                count += dark ? (g > 200 ? 1 : 0) : (g < 60 ? 1 : 0);
+            }
+        }
+        return count;
+    }
+
     /**
-     * @brief Test PDF cache management.
+     * @brief R2 end to end in a viewport: tiles arrive without GUI-thread
+     *        renders, a zoom or dark-mode switch never shows a blank page,
+     *        and a second viewport reuses the tiles.
      */
-    static bool testPdfCache() {
-        printf("  testPdfCache... ");
+    static bool testPdfTilesInViewport() {
+        printf("  testPdfTilesInViewport... ");
+
+        QTemporaryDir dir;
+        const QString path = dir.filePath("tiles.pdf");
+        if (!dir.isValid() || !PdfTileTests::writeSyntheticPdf(path)) {
+            printf("FAILED: could not create the fixture PDF\n");
+            return false;
+        }
+        auto doc = Document::createForPdf("Tiles", path);
+        if (!doc || doc->pageCount() != 2) {
+            printf("FAILED: fixture did not open as a 2-page notebook\n");
+            return false;
+        }
+        const int guiRendersBefore = PdfTileCache::instance().stats().guiThreadRenders;
+
+        DocumentViewport vp;
+        vp.resize(800, 600);
+        vp.setDocument(doc.get());
+        // Light mode explicitly: the default follows the desktop theme, and
+        // the ink checks below assume dark text on white paper.
+        vp.setDarkMode(false);
+        vp.setPdfDarkModeEnabled(false);
+        vp.grab();  // applies the initial fit-to-width zoom
+        QCoreApplication::processEvents();
+        vp.setZoomLevel(1.0);
+        vp.setPanOffset(QPointF(0, 0));
+
+        // 1. First paint queues work; tiles then complete and show the text.
+        vp.grab();
+        if (!waitPdfComplete(vp, 10000)) {
+            printf("FAILED: tiles never completed at 100%%\n");
+            return false;
+        }
+        if (inkPixels(vp.grab().toImage(), false) < 200) {
+            printf("FAILED: page drawn blank after tiles arrived\n");
+            return false;
+        }
+
+        // 2. Zoom: the very next frame shows old tiles/base, never blank paper.
+        vp.setZoomLevel(4.0);
+        if (inkPixels(vp.grab().toImage(), false) < 50) {
+            printf("FAILED: blank frame right after zooming (no placeholders)\n");
+            return false;
+        }
+        if (!waitPdfComplete(vp, 10000)) {
+            printf("FAILED: tiles never completed at 400%%\n");
+            return false;
+        }
+
+        // 3. Dark mode: light tiles stand in, then inverted tiles arrive.
+        vp.setDarkMode(true);
+        vp.setPdfDarkModeEnabled(true);
+        vp.setSkipImageMasking(false);
+        const QImage switching = vp.grab().toImage();
+        if (inkPixels(switching, false) + inkPixels(switching, true) < 50) {
+            printf("FAILED: blank frame right after the dark-mode switch\n");
+            return false;
+        }
+        if (!waitPdfComplete(vp, 10000)) {
+            printf("FAILED: dark tiles never completed\n");
+            return false;
+        }
+        if (inkPixels(vp.grab().toImage(), true) < 50) {
+            printf("FAILED: dark tiles are not inverted (no light text on dark)\n");
+            return false;
+        }
+
+        // 4. A second viewport on the same view reuses the resident tiles.
+        DocumentViewport vp2;
+        vp2.resize(800, 600);
+        vp2.setDocument(doc.get());
+        vp2.setDarkMode(true);
+        vp2.setPdfDarkModeEnabled(true);
+        vp2.setSkipImageMasking(false);
+        vp2.setZoomLevel(4.0);
+        vp2.setPanOffset(vp.panOffset());
+        if (!pdfVisibleComplete(vp2)) {
+            printf("FAILED: second viewport did not reuse the resident tiles\n");
+            return false;
+        }
+
+        // 5. Nothing was ever rendered on the GUI thread.
+        if (PdfTileCache::instance().stats().guiThreadRenders != guiRendersBefore) {
+            printf("FAILED: a PDF tile was rendered on the GUI thread\n");
+            return false;
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+    /**
+     * @brief R2 acceptance criterion 2: at 400% and 1000% the PDF on screen is
+     *        the exact tiles blitted 1:1 -- every frame pixel of a tile equals
+     *        the tile's pixel, at the viewport's real devicePixelRatio. Run the
+     *        suite with QT_SCALE_FACTOR=2 to check DPR 2.
+     */
+    static bool testPdfTilesSharpOneToOne() {
+        printf("  testPdfTilesSharpOneToOne... ");
+
+        QTemporaryDir dir;
+        const QString path = dir.filePath("sharp.pdf");
+        if (!dir.isValid() || !PdfTileTests::writeSyntheticPdf(path)) {
+            printf("FAILED: could not create the fixture PDF\n");
+            return false;
+        }
+        auto doc = Document::createForPdf("Sharp", path);
+        if (!doc) {
+            printf("FAILED: fixture did not open\n");
+            return false;
+        }
+        DocumentViewport vp;
+        vp.resize(800, 600);
+        vp.setDocument(doc.get());
+        vp.setDarkMode(false);
+        vp.setPdfDarkModeEnabled(false);
+        vp.grab();
+        QCoreApplication::processEvents();
+        const qreal dpr = vp.devicePixelRatioF();
+
+        for (const qreal zoom : {4.0, 10.0}) {
+            vp.setZoomLevel(zoom);
+            const QPointF pagePos = vp.pagePosition(0);
+            const QSizeF pageSize = doc->pageSizeAt(0);
+            vp.setPanOffset(pagePos + QPointF(pageSize.width() / 2, pageSize.height() / 2)
+                            - QPointF(vp.width(), vp.height()) / (2.0 * zoom));
+            vp.grab();
+            if (!waitPdfComplete(vp, 15000)) {
+                printf("FAILED: tiles never completed at %d%%\n", qRound(zoom * 100));
+                return false;
+            }
+            const QImage frame = vp.grab().toImage();
+
+            PdfPageRef ref;
+            qreal scale = 0.0;
+            qreal ds = 0.0;
+            QRectF visible;
+            if (!vp.pdfPlanInputs(doc->page(0), 0, &ref, &scale, &visible, &ds)) {
+                printf("FAILED: page 0 has no PDF plan inputs\n");
+                return false;
+            }
+            const auto plan = PdfTileCache::instance().planPage(
+                vp.pdfRequesterId(), ref, scale, vp.pdfTileStyle(), visible,
+                PdfTileCache::RequestPolicy::None);
+            if (!plan.complete || plan.exact.isEmpty() || plan.baseIsFinal) {
+                printf("FAILED: no complete exact plan at %d%%\n", qRound(zoom * 100));
+                return false;
+            }
+            const QPointF origin = (pagePos - vp.panOffset()) * zoom * dpr;
+            int inkedTiles = 0;
+            for (const auto& tile : plan.exact) {
+                const QRect& r = tile.first;
+                const QPixmap& pm = tile.second;
+                if (pm.size() != r.size() || !qFuzzyCompare(pm.devicePixelRatio(), ds)
+                    || !qFuzzyCompare(ds, zoom * dpr)) {
+                    printf("FAILED: tile %dx%d dpr %.3f for rect %dx%d at device scale %.3f\n",
+                           pm.width(), pm.height(), pm.devicePixelRatio(), r.width(), r.height(), ds);
+                    return false;
+                }
+                const QImage img = pm.toImage();
+                // The part of the tile inside the frame, inset 2 px from every
+                // edge (page border / frame edge).
+                const QRect onFrame = QRectF(origin + QPointF(r.topLeft()), QSizeF(r.size()))
+                                          .toAlignedRect().adjusted(2, 2, -2, -2)
+                                          .intersected(frame.rect().adjusted(2, 2, -2, -2));
+                if (onFrame.width() < 16 || onFrame.height() < 16 || inkPixels(img, false) < 20) {
+                    continue;  // barely visible or blank margin: proves nothing
+                }
+                // Qt rounds the page origin; accept the best of +-1 px.
+                double bestShare = 0.0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        qint64 same = 0;
+                        qint64 total = 0;
+                        for (int y = onFrame.top(); y <= onFrame.bottom(); ++y) {
+                            for (int x = onFrame.left(); x <= onFrame.right(); ++x) {
+                                const QPoint tp = QPoint(x, y) - (origin + QPointF(r.topLeft())).toPoint()
+                                                  + QPoint(dx, dy);
+                                if (!img.rect().contains(tp)) {
+                                    continue;
+                                }
+                                ++total;
+                                same += (frame.pixel(x, y) | 0xff000000u) == (img.pixel(tp) | 0xff000000u);
+                            }
+                        }
+                        if (total > 0) {
+                            bestShare = std::max(bestShare, double(same) / total);
+                        }
+                    }
+                }
+                if (bestShare < 0.995) {
+                    printf("FAILED: at %d%% (DPR %.2f) only %.1f%% of a tile's pixels reach the "
+                           "frame unchanged (not a 1:1 blit)\n",
+                           qRound(zoom * 100), dpr, bestShare * 100.0);
+                    return false;
+                }
+                ++inkedTiles;
+            }
+            if (inkedTiles == 0) {
+                printf("FAILED: no tile with text was visible at %d%%\n", qRound(zoom * 100));
+                return false;
+            }
+        }
+        printf("PASSED (DPR %.2f)\n", dpr);
+        return true;
+    }
+
+    /// Text-like pixels of one notebook page as currently shown.
+    static int pageInk(DocumentViewport& vp, const QImage& frame, int pageIndex, bool dark) {
+        const QPointF pos = vp.pagePosition(pageIndex);
+        const QSizeF size = vp.m_document->pageSizeAt(pageIndex);
+        // grab() images are in device pixels (QT_SCALE_FACTOR=2 runs).
+        const qreal k = vp.zoomLevel() * frame.devicePixelRatio();
+        const QRect r = QRectF((pos - vp.panOffset()) * k, size * k)
+                            .toAlignedRect().intersected(frame.rect());
+        return r.isEmpty() ? 0 : inkPixels(frame.copy(r), dark);
+    }
+
+    /// Non-white pixels of one notebook page (text drawn grey when zoomed out counts).
+    static int pageContent(DocumentViewport& vp, const QImage& frame, int pageIndex) {
+        const QPointF pos = vp.pagePosition(pageIndex);
+        const QSizeF size = vp.m_document->pageSizeAt(pageIndex);
+        // grab() images are in device pixels (QT_SCALE_FACTOR=2 runs).
+        const qreal k = vp.zoomLevel() * frame.devicePixelRatio();
+        const QRect r = QRectF((pos - vp.panOffset()) * k, size * k)
+                            .toAlignedRect().intersected(frame.rect());
+        int count = 0;
+        for (int y = r.top(); y <= r.bottom(); y += 2) {
+            for (int x = r.left(); x <= r.right(); x += 2) {
+                count += qGray(frame.pixel(x, y)) < 200 ? 1 : 0;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief R2 Tasks 4.1-4.3: two PDF files in one notebook never share
+     *        tiles, two-column layout completes both pages of a row, and a
+     *        PDF replaced at the same path never keeps showing old tiles.
+     */
+    static bool testPdfTilesEdgeCases() {
+        printf("  testPdfTilesEdgeCases... ");
+
+        QTemporaryDir dir;
+        const QString pathA = dir.filePath("a.pdf");
+        const QString pathB = dir.filePath("b.pdf");
+        if (!dir.isValid() || !PdfTileTests::writeSyntheticPdf(pathA, 0)
+            || !PdfTileTests::writeSyntheticPdf(pathB, 1)) {
+            printf("FAILED: could not create fixture PDFs\n");
+            return false;
+        }
+
+        // 4.2: pages A0, B0, A1 -- B0 is page 0 of another file, and has a
+        // large black block that A0 lacks.
+        auto doc = Document::createForPdf("Multi", pathA);
+        if (!doc) {
+            printf("FAILED: could not open fixture A\n");
+            return false;
+        }
+        const QString sourceB = doc->registerSource(pathB, Document::computePdfHash(pathB),
+                                                    Document::getPdfFileSize(pathB), false, 2);
+        auto pageB = Page::createForPdf(doc->page(0)->size, 0, sourceB);
+        if (!doc->restorePageFromSnapshot(1, pageB->toJson()) || doc->pageCount() != 3) {
+            printf("FAILED: could not add the page from the second PDF\n");
+            return false;
+        }
+
+        DocumentViewport vp;
+        vp.resize(1000, 700);
+        vp.setDocument(doc.get());
+        // Light mode explicitly (the default follows the desktop theme). The
+        // first paint applies the initial fit-to-width zoom; let it happen
+        // before choosing our own view.
+        vp.setDarkMode(false);
+        vp.setPdfDarkModeEnabled(false);
+        vp.grab();
+        QCoreApplication::processEvents();
+        vp.setLayoutMode(LayoutMode::TwoColumn);  // 4.1: A0 | B0 on one row
+        vp.setZoomLevel(0.55);
+        vp.setPanOffset(QPointF(0, 0));
+        vp.grab();
+        if (!qFuzzyCompare(vp.zoomLevel(), 0.55)) {
+            printf("FAILED: test setup: zoom is %.2f, not 0.55\n", vp.zoomLevel());
+            return false;
+        }
+
+        // Waiting first: page sizes arrive from the tile workers
+        if (!waitPdfComplete(vp, 10000)) {
+            printf("FAILED: two-column row with two sources never completed\n");
+            return false;
+        }
+        const PdfPageRef refA = vp.pdfPageRefFor(doc->page(0));
+        const PdfPageRef refB = vp.pdfPageRefFor(doc->page(1));
+        if (!refA.isValid() || !refB.isValid() || refA.pdfPath == refB.pdfPath || refA.pdfPage != refB.pdfPage) {
+            printf("FAILED: the two sources did not resolve to two files, same page index\n");
+            return false;
+        }
+        QImage frame = vp.grab().toImage();
+        // A0 shows its text (grey when zoomed out); B0 adds a big black block.
+        const int contentA = pageContent(vp, frame, 0);
+        const int inkA = pageInk(vp, frame, 0, false);
+        const int inkB = pageInk(vp, frame, 1, false);
+        if (contentA < 100 || inkB < 1000 || inkB < 3 * std::max(inkA, 50)) {
+            printf("FAILED: pages from two files look alike (content A %d, ink A %d vs B %d)\n",
+                   contentA, inkA, inkB);
+            return false;
+        }
+
+        // 4.3: file A replaced atomically at the same path, with the block.
+        const QString tmp = dir.filePath("a-new.pdf");
+        if (!PdfTileTests::writeSyntheticPdf(tmp, 1) || !QFile::remove(pathA) || !QFile::rename(tmp, pathA)) {
+            printf("FAILED: could not replace fixture A\n");
+            return false;
+        }
+        vp.notifyPdfChanged();
+        vp.grab();
+        if (!waitPdfComplete(vp, 10000)) {
+            printf("FAILED: tiles never completed after the PDF was replaced\n");
+            return false;
+        }
+        frame = vp.grab().toImage();
+        const int inkAfter = pageInk(vp, frame, 0, false);
+        if (inkAfter < 1000 || inkAfter < 3 * std::max(inkA, 50)) {
+            printf("FAILED: replaced PDF still shows old tiles (ink %d before, %d after)\n", inkA, inkAfter);
+            return false;
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+    /**
+     * @brief PDF tile entry points (R2) must be safe without any PDF.
+     */
+    /**
+     * @brief R1 Task 0.4: changing the page gap must move the pages
+     *        (the layout cache used to stay stale).
+     */
+    static bool testPageGapInvalidatesLayout() {
+        printf("  testPageGapInvalidatesLayout... ");
+        DocumentViewport viewport;
+        viewport.resize(800, 600);
+        auto doc = Document::createNew("Gap");
+        doc->addPage();
+        doc->addPage();
+        viewport.setDocument(doc.get());
+        viewport.setLayoutMode(LayoutMode::SingleColumn);
+        const qreal y1 = viewport.pagePosition(1).y();
+        const qreal y2 = viewport.pagePosition(2).y();
+        viewport.setPageGap(viewport.pageGap() + 50);
+        const qreal dy1 = viewport.pagePosition(1).y() - y1;
+        const qreal dy2 = viewport.pagePosition(2).y() - y2;
+        if (!qFuzzyCompare(dy1, 50.0) || !qFuzzyCompare(dy2, 100.0)) {
+            printf("FAILED: pages moved by %.1f and %.1f instead of 50 and 100\n", dy1, dy2);
+            return false;
+        }
+        printf("PASSED\n");
+        return true;
+    }
+
+    /**
+     * @brief R1 Task 1.5: deferred pinch and pan gestures end where the
+     *        pre-camera formulas put them (written out here independently),
+     *        and the transformed-snapshot paint path runs mid-gesture.
+     */
+    static bool testDeferredGesturesApplyExpectedView() {
+        printf("  testDeferredGesturesApplyExpectedView... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+        auto near = [](QPointF a, QPointF b) {
+            return std::abs(a.x() - b.x()) < 1e-9 && std::abs(a.y() - b.y()) < 1e-9;
+        };
+        auto doc = Document::createNew("Gestures");
+        for (int i = 0; i < 5; ++i) {
+            doc->addPage();
+        }
+        DocumentViewport viewport;
+        viewport.resize(1200, 800);
+        // Gestures refuse to start on a hidden widget.
+        viewport.setAttribute(Qt::WA_DontShowOnScreen, true);
+        viewport.show();
+        QApplication::processEvents();
+        viewport.setDocument(doc.get());
+        viewport.setZoomLevel(1.0);
+        viewport.setPanOffset(QPointF(-100, 2000));
+        const qreal z0 = viewport.zoomLevel();
+        const QPointF p0 = viewport.panOffset();
+
+        // ----- Pinch with a moving centre -----
+        const QPointF c0(600, 400), c1(630, 380), c2(650, 370);
+        viewport.beginZoomGesture(c0);
+        if (!viewport.isZoomGestureActive())
+            return fail("zoom gesture did not start");
+        viewport.updateZoomGesture(1.25, c1);
+        viewport.updateZoomGesture(1.1, c2);
+        viewport.grab();  // transformed-snapshot paint path
+        if (viewport.zoomLevel() != z0 || viewport.panOffset() != p0)
+            return fail("the view moved before the gesture ended");
+        viewport.endZoomGesture();
+        const qreal finalZoom = z0 * 1.25 * 1.1;
+        const QPointF targetPan = p0 - (c2 - c0) / z0;
+        const QPointF expectedPan = (c2 / z0 + p0) - c2 / finalZoom + (targetPan - p0);
+        if (viewport.isZoomGestureActive())
+            return fail("zoom gesture still active after end");
+        if (viewport.zoomLevel() != finalZoom)
+            return fail("pinch ended at the wrong zoom");
+        if (!near(viewport.panOffset(), expectedPan))
+            return fail("pinch ended at the wrong pan");
+
+        // ----- Pan -----
+        const QPointF p1 = viewport.panOffset();
+        viewport.beginPanGesture();
+        viewport.updatePanGesture(QPointF(40.5, -12));
+        viewport.updatePanGesture(QPointF(-10, 160.25));
+        viewport.grab();
+        viewport.endPanGesture();
+        if (viewport.isPanGestureActive())
+            return fail("pan gesture still active after end");
+        if (!near(viewport.panOffset(), p1 + QPointF(30.5, 148.25)))
+            return fail("pan ended at the wrong offset");
+
+        // ----- A pan far past the content is clamped at the end -----
+        viewport.beginPanGesture();
+        viewport.updatePanGesture(QPointF(0, -1e6));
+        viewport.endPanGesture();
+        const qreal minY = -(viewport.height() / viewport.zoomLevel()) * 0.5;
+        if (viewport.panOffset().y() != minY)
+            return fail("over-pan was not clamped to half a viewport");
+        printf("PASSED\n");
+        return true;
+    }
+
+    /**
+     * @brief R1 Task 0.5: pageWithNearestCenterY() (binary search) returns
+     *        exactly what the full scan it replaced returned, for both layouts,
+     *        mixed page sizes, gaps, and points in gaps / above / below.
+     */
+    static bool testNearestCenterYMatchesFullScan() {
+        printf("  testNearestCenterYMatchesFullScan... ");
+        DocumentViewport viewport;
+        viewport.resize(800, 600);
+        auto doc = Document::createNew("Centres");
+        for (int i = 0; i < 40; ++i) {
+            doc->addPage();
+        }
+        for (int i = 0; i < doc->pageCount(); ++i) {
+            // Mixed sizes, including repeats so two-column rows tie.
+            const qreal w = 500 + (i * 37) % 300;
+            const qreal h = (i % 5 == 0) ? 1200 : 600 + (i * 53) % 500;
+            doc->setPageSize(i, QSizeF(w, h));
+        }
+        viewport.setDocument(doc.get());
+        auto fullScan = [&](qreal y) {
+            int best = -1;
+            qreal minDist = std::numeric_limits<qreal>::max();
+            for (int p = 0; p < doc->pageCount(); ++p) {
+                const qreal dist = qAbs(y - viewport.pageRect(p).center().y());
+                if (dist < minDist) { minDist = dist; best = p; }
+            }
+            return best;
+        };
+        int checked = 0;
+        for (LayoutMode mode : {LayoutMode::SingleColumn, LayoutMode::TwoColumn}) {
+            viewport.setLayoutMode(mode);
+            for (int gap : {0, 24, 150}) {
+                viewport.setPageGap(gap);
+                const qreal height = viewport.pagePosition(doc->pageCount() - 1).y() + 2000;
+                for (qreal y = -300; y < height; y += 7.3) {
+                    const int expected = fullScan(y);
+                    const int got = viewport.pageWithNearestCenterY(y);
+                    if (got != expected) {
+                        printf("FAILED: mode %d gap %d y %.1f: got page %d, full scan %d\n",
+                               static_cast<int>(mode), gap, y, got, expected);
+                        return false;
+                    }
+                    ++checked;
+                }
+            }
+        }
+        printf("PASSED (%d positions)\n", checked);
+        return true;
+    }
+
+    static bool testPdfTilesWithoutPdf() {
+        printf("  testPdfTilesWithoutPdf... ");
         
         DocumentViewport viewport;
         viewport.resize(800, 600);
         auto doc = Document::createNew("Test");
         viewport.setDocument(doc.get());
         
-        // Without PDF loaded, cache operations should not crash
-        viewport.invalidatePdfCache();
-        viewport.preloadPdfCache();
+        // Without a PDF, tile operations should not crash or resolve anything
+        viewport.notifyPdfChanged();
+        viewport.requestNeighbourPdfBases();
+        viewport.cancelPdfTileRequests();
+        if (viewport.pdfPageRefFor(doc->page(0)).isValid()) {
+            printf("FAILED: a non-PDF page resolved to a PDF page\n");
+            return false;
+        }
         
-        // Test cache capacity changes with layout
+        // Layout switches and zoom changes no longer touch any PDF cache state
         viewport.setLayoutMode(LayoutMode::SingleColumn);
-        // Capacity should be set (can't directly test private member)
-        
         viewport.setLayoutMode(LayoutMode::TwoColumn);
-        // Capacity should increase
+        viewport.setZoomLevel(2.0);
         
         printf("PASSED\n");
         return true;
@@ -429,21 +981,6 @@ public:
         }
         if (pe.source != PointerEvent::Mouse) {
             printf("FAILED: PointerEvent source not set\n");
-            return false;
-        }
-        
-        // Test GestureState
-        GestureState gs;
-        gs.activeGesture = GestureState::PinchZoom;
-        gs.zoomFactor = 1.5;
-        gs.reset();
-        
-        if (gs.activeGesture != GestureState::None) {
-            printf("FAILED: GestureState reset failed\n");
-            return false;
-        }
-        if (!qFuzzyCompare(gs.zoomFactor, 1.0)) {
-            printf("FAILED: GestureState zoomFactor reset failed\n");
             return false;
         }
         
@@ -504,20 +1041,20 @@ public:
         viewport.setCurrentTool(ToolType::Pen);
         viewport.setPanOffset(QPointF(0, 0));
         viewport.handlePointerEvent(makeEvent(PointerEvent::Press, farOffPage));
-        if (!viewport.m_offPagePanArmed)
+        if (!viewport.m_input.m_offPagePanArmed)
             return fail("off-page press did not arm the pan");
-        if (viewport.m_isDrawing)
+        if (viewport.m_penTool->m_isDrawing)
             return fail("off-page press started a stroke");
-        if (viewport.m_offPagePanDragging)
+        if (viewport.m_input.m_offPagePanDragging)
             return fail("pan started before the pointer left the tap slop");
 
         viewport.handlePointerEvent(
             makeEvent(PointerEvent::Move, farOffPage + QPointF(0, -150)));
-        if (!viewport.m_offPagePanDragging)
+        if (!viewport.m_input.m_offPagePanDragging)
             return fail("moving past the slop did not start the pan");
         viewport.handlePointerEvent(
             makeEvent(PointerEvent::Release, farOffPage + QPointF(0, -150)));
-        if (viewport.m_offPagePanArmed || viewport.m_offPagePanDragging)
+        if (viewport.m_input.m_offPagePanArmed || viewport.m_input.m_offPagePanDragging)
             return fail("release left off-page pan state behind");
         if (viewport.panOffset().y() < 100.0)
             return fail("off-page drag did not scroll the viewport");
@@ -525,7 +1062,7 @@ public:
         // ----- The setting gates the whole feature -----
         DocumentViewport::setPanOutsidePagesEnabled(false);
         viewport.handlePointerEvent(makeEvent(PointerEvent::Press, farOffPage));
-        const bool armedWhileDisabled = viewport.m_offPagePanArmed;
+        const bool armedWhileDisabled = viewport.m_input.m_offPagePanArmed;
         viewport.handlePointerEvent(makeEvent(PointerEvent::Release, farOffPage));
         DocumentViewport::setPanOutsidePagesEnabled(true);
         if (armedWhileDisabled)
@@ -533,7 +1070,7 @@ public:
 
         // ----- A near-miss at the page edge still belongs to the tool -----
         viewport.handlePointerEvent(makeEvent(PointerEvent::Press, nearMiss));
-        const bool armedOnNearMiss = viewport.m_offPagePanArmed;
+        const bool armedOnNearMiss = viewport.m_input.m_offPagePanArmed;
         viewport.handlePointerEvent(makeEvent(PointerEvent::Release, nearMiss));
         if (armedOnNearMiss)
             return fail("a near-miss at the page edge should reach the tool");
@@ -554,7 +1091,7 @@ public:
         edgelessPress.viewportPos = QPointF(-400.0, 120.0);
         edgelessPress.pageHit =
             edgelessViewport.viewportToPage(edgelessPress.viewportPos);
-        if (edgelessViewport.shouldArmOffPagePan(edgelessPress))
+        if (edgelessViewport.m_input.shouldArmOffPagePan(edgelessPress))
             return fail("edgeless canvas should never arm an off-page pan");
         edgelessViewport.hide();
         edgelessViewport.setDocument(nullptr);
@@ -562,13 +1099,13 @@ public:
         // ----- An in-progress lasso keeps going outside the page -----
         viewport.setCurrentTool(ToolType::Lasso);
         viewport.handlePointerEvent(makeEvent(PointerEvent::Press, onPage));
-        if (!viewport.m_isDrawingLasso)
+        if (!viewport.m_lassoTool->m_isDrawingLasso)
             return fail("lasso press on a page did not start a path");
-        const int lassoPointsOnPage = viewport.m_lassoPath.size();
+        const int lassoPointsOnPage = viewport.m_lassoTool->m_lassoPath.size();
         viewport.handlePointerEvent(makeEvent(PointerEvent::Move, farOffPage));
-        if (viewport.m_offPagePanArmed)
+        if (viewport.m_input.m_offPagePanArmed)
             return fail("an in-progress lasso was hijacked by the off-page pan");
-        if (viewport.m_lassoPath.size() <= lassoPointsOnPage)
+        if (viewport.m_lassoTool->m_lassoPath.size() <= lassoPointsOnPage)
             return fail("lasso path did not continue outside the page");
         viewport.handlePointerEvent(makeEvent(PointerEvent::Release, farOffPage));
 
@@ -594,7 +1131,7 @@ public:
         PointerEvent eraserPress = makeEvent(PointerEvent::Press, farOffPage);
         eraserPress.isEraser = true;
         viewport.handlePointerEvent(eraserPress);
-        if (!viewport.m_offPagePanArmed)
+        if (!viewport.m_input.m_offPagePanArmed)
             return fail("hardware eraser press off-page did not arm the pan");
         PointerEvent eraserMove =
             makeEvent(PointerEvent::Move, farOffPage + QPointF(0, -130));
@@ -604,7 +1141,7 @@ public:
             makeEvent(PointerEvent::Release, farOffPage + QPointF(0, -130));
         eraserRelease.isEraser = true;
         viewport.handlePointerEvent(eraserRelease);
-        if (viewport.m_isDrawingEraserLasso)
+        if (viewport.m_eraserTool->m_isDrawingLasso)
             return fail("hardware eraser off-page started an eraser lasso");
         if (firstPage->activeLayer()->strokes().size() != strokesBefore)
             return fail("hardware eraser off-page deleted strokes while panning");
@@ -620,28 +1157,28 @@ public:
 
         viewport.setCurrentTool(ToolType::ObjectSelect);
         viewport.selectObject(imageRaw, false);
-        if (viewport.m_selectedObjects.isEmpty())
+        if (viewport.m_objectTool->m_selectedObjects.isEmpty())
             return fail("object was not selected for the tap test");
         viewport.handlePointerEvent(makeEvent(PointerEvent::Press, farOffPage));
-        if (!viewport.m_offPagePanArmed)
+        if (!viewport.m_input.m_offPagePanArmed)
             return fail("off-page press under ObjectSelect did not arm the pan");
         viewport.handlePointerEvent(makeEvent(PointerEvent::Release, farOffPage));
-        if (!viewport.m_selectedObjects.isEmpty())
+        if (!viewport.m_objectTool->m_selectedObjects.isEmpty())
             return fail("off-page tap did not clear the object selection");
 
         // ----- Handles that hang off the page still belong to the tool -----
         viewport.selectObject(imageRaw, false);
-        const QRectF bounds = viewport.objectBoundsInViewport(imageRaw);
+        const QRectF bounds = viewport.m_objectTool->objectBoundsInViewport(imageRaw);
         if (bounds.isEmpty())
             return fail("selected object had no viewport bounds");
-        if (viewport.objectHandleAtPoint(bounds.topLeft())
+        if (viewport.m_objectTool->objectHandleAtPoint(bounds.topLeft())
                 == DocumentViewport::HandleHit::None)
             return fail("object corner was not recognised as a resize handle");
         if (!viewport.toolClaimsOffPagePress(
                 makeEvent(PointerEvent::Press, bounds.topLeft())))
             return fail("resize handle press was not claimed by the tool");
 
-        viewport.deselectAllObjects();
+        viewport.m_objectTool->deselectAllObjects();
         viewport.hide();
         viewport.setDocument(nullptr);
         DocumentViewport::setPanOutsidePagesEnabled(savedSetting);
@@ -759,7 +1296,7 @@ public:
         const auto resolve = [](ActionMode persistent,
                                 PointerEvent::Source source,
                                 Qt::MouseButton button) {
-            return DocumentViewport::effectiveObjectActionModeForPointer(
+            return ObjectSelectController::effectiveObjectActionModeForPointer(
                 persistent, source, button);
         };
 
@@ -785,24 +1322,24 @@ public:
         }
 
         DocumentViewport viewport;
-        viewport.m_objectActionMode = ActionMode::Select;
+        viewport.m_objectTool->m_objectActionMode = ActionMode::Select;
         PointerEvent press;
         press.type = PointerEvent::Press;
         press.source = PointerEvent::Mouse;
         press.button = Qt::RightButton;
         press.buttons = Qt::RightButton;
-        viewport.beginObjectPointerGesture(press);
+        viewport.m_objectTool->beginObjectPointerGesture(press);
 
-        if (viewport.m_objectGestureActionMode != ActionMode::Create
-            || viewport.m_objectActionMode != ActionMode::Select
-            || viewport.m_objectGestureButton != Qt::RightButton) {
+        if (viewport.m_objectTool->m_objectGestureActionMode != ActionMode::Create
+            || viewport.m_objectTool->m_objectActionMode != ActionMode::Select
+            || viewport.m_objectTool->m_objectGestureButton != Qt::RightButton) {
             printf("FAILED: gesture changed persistent mode or cached wrong state\n");
             return false;
         }
 
-        viewport.resetObjectPointerGesture();
-        if (viewport.m_objectGestureButton != Qt::NoButton
-            || viewport.m_objectActionMode != ActionMode::Select) {
+        viewport.m_objectTool->resetObjectPointerGesture();
+        if (viewport.m_objectTool->m_objectGestureButton != Qt::NoButton
+            || viewport.m_objectTool->m_objectActionMode != ActionMode::Select) {
             printf("FAILED: gesture reset changed persistent mode\n");
             return false;
         }
@@ -819,60 +1356,60 @@ public:
 
         DocumentViewport viewport;
         viewport.m_currentTool = ToolType::ObjectSelect;
-        viewport.m_objectInsertMode = DocumentViewport::ObjectInsertMode::Text;
-        viewport.m_objectActionMode = DocumentViewport::ObjectActionMode::Create;
+        viewport.m_objectTool->m_objectInsertMode = DocumentViewport::ObjectInsertMode::Text;
+        viewport.m_objectTool->m_objectActionMode = DocumentViewport::ObjectActionMode::Create;
 
         PointerEvent press;
         press.source = PointerEvent::Mouse;
         press.button = Qt::LeftButton;
-        viewport.beginObjectPointerGesture(press);
-        viewport.m_pointerActive = true;
-        viewport.m_activeSource = PointerEvent::Mouse;
-        viewport.m_isCreatingTextBox = true;
+        viewport.m_objectTool->beginObjectPointerGesture(press);
+        viewport.m_input.m_pointerActive = true;
+        viewport.m_input.m_activeSource = PointerEvent::Mouse;
+        viewport.m_objectTool->m_isCreatingTextBox = true;
 
         viewport.setObjectInsertMode(DocumentViewport::ObjectInsertMode::Image);
-        if (viewport.m_isCreatingTextBox || viewport.m_pointerActive
-            || viewport.m_objectGestureButton != Qt::NoButton) {
+        if (viewport.m_objectTool->m_isCreatingTextBox || viewport.m_input.m_pointerActive
+            || viewport.m_objectTool->m_objectGestureButton != Qt::NoButton) {
             printf("FAILED: insert-mode change did not cancel text creation\n");
             return false;
         }
 
-        viewport.beginObjectPointerGesture(press);
-        viewport.m_pointerActive = true;
-        viewport.m_isCreatingTextBox = true;
+        viewport.m_objectTool->beginObjectPointerGesture(press);
+        viewport.m_input.m_pointerActive = true;
+        viewport.m_objectTool->m_isCreatingTextBox = true;
         viewport.setObjectActionMode(DocumentViewport::ObjectActionMode::Select);
-        if (viewport.m_isCreatingTextBox || viewport.m_pointerActive
-            || viewport.m_objectGestureButton != Qt::NoButton
-            || viewport.m_objectGestureActionMode
+        if (viewport.m_objectTool->m_isCreatingTextBox || viewport.m_input.m_pointerActive
+            || viewport.m_objectTool->m_objectGestureButton != Qt::NoButton
+            || viewport.m_objectTool->m_objectGestureActionMode
                 != DocumentViewport::ObjectActionMode::Select) {
             printf("FAILED: action-mode change did not cancel and resync gesture state\n");
             return false;
         }
 
-        viewport.m_objectActionMode = DocumentViewport::ObjectActionMode::Select;
+        viewport.m_objectTool->m_objectActionMode = DocumentViewport::ObjectActionMode::Select;
         press.button = Qt::RightButton;
-        viewport.beginObjectPointerGesture(press);
-        viewport.m_pointerActive = true;
-        viewport.m_activeSource = PointerEvent::Mouse;
-        viewport.m_isCreatingTextBox = true;
+        viewport.m_objectTool->beginObjectPointerGesture(press);
+        viewport.m_input.m_pointerActive = true;
+        viewport.m_input.m_activeSource = PointerEvent::Mouse;
+        viewport.m_objectTool->m_isCreatingTextBox = true;
 
         PointerEvent mismatchedRelease;
         mismatchedRelease.type = PointerEvent::Release;
         mismatchedRelease.source = PointerEvent::Mouse;
         mismatchedRelease.button = Qt::LeftButton;
         mismatchedRelease.buttons = Qt::RightButton;
-        viewport.handlePointerRelease_ObjectSelect(mismatchedRelease);
-        if (!viewport.m_isCreatingTextBox
-            || viewport.m_objectGestureButton != Qt::RightButton) {
+        viewport.m_objectTool->release(mismatchedRelease);
+        if (!viewport.m_objectTool->m_isCreatingTextBox
+            || viewport.m_objectTool->m_objectGestureButton != Qt::RightButton) {
             printf("FAILED: chord release cancelled while initiating button was held\n");
             return false;
         }
 
         mismatchedRelease.buttons = Qt::NoButton;
-        viewport.handlePointerRelease_ObjectSelect(mismatchedRelease);
-        if (viewport.m_isCreatingTextBox || viewport.m_pointerActive
-            || viewport.m_objectGestureButton != Qt::NoButton
-            || viewport.m_objectActionMode != DocumentViewport::ObjectActionMode::Select) {
+        viewport.m_objectTool->release(mismatchedRelease);
+        if (viewport.m_objectTool->m_isCreatingTextBox || viewport.m_input.m_pointerActive
+            || viewport.m_objectTool->m_objectGestureButton != Qt::NoButton
+            || viewport.m_objectTool->m_objectActionMode != DocumentViewport::ObjectActionMode::Select) {
             printf("FAILED: lost initiating release left a stuck gesture\n");
             return false;
         }
@@ -880,12 +1417,12 @@ public:
         ImageObject object;
         const QPointF originalPosition(25, 40);
         object.position = QPointF(125, 140);
-        viewport.m_selectedObjects.append(&object);
-        viewport.m_objectOriginalPositions.insert(object.id, originalPosition);
-        viewport.m_isDraggingObjects = true;
-        viewport.cancelObjectPointerGesture();
-        if (object.position != originalPosition || viewport.m_isDraggingObjects
-            || viewport.m_selectedObjects.size() != 1) {
+        viewport.m_objectTool->m_selectedObjects.append(&object);
+        viewport.m_objectTool->m_objectOriginalPositions.insert(object.id, originalPosition);
+        viewport.m_objectTool->m_isDraggingObjects = true;
+        viewport.m_objectTool->cancelObjectPointerGesture();
+        if (object.position != originalPosition || viewport.m_objectTool->m_isDraggingObjects
+            || viewport.m_objectTool->m_selectedObjects.size() != 1) {
             printf("FAILED: drag cancellation did not restore position and selection\n");
             return false;
         }
@@ -895,37 +1432,37 @@ public:
         object.position = QPointF(300, 400);
         object.size = QSizeF(500, 600);
         object.rotation = 70.0;
-        viewport.m_resizeOriginalPosition = originalPosition;
-        viewport.m_resizeOriginalSize = originalSize;
-        viewport.m_resizeOriginalRotation = originalRotation;
-        viewport.m_isResizingObject = true;
-        viewport.cancelObjectPointerGesture();
+        viewport.m_objectTool->m_resizeOriginalPosition = originalPosition;
+        viewport.m_objectTool->m_resizeOriginalSize = originalSize;
+        viewport.m_objectTool->m_resizeOriginalRotation = originalRotation;
+        viewport.m_objectTool->m_isResizingObject = true;
+        viewport.m_objectTool->cancelObjectPointerGesture();
         if (object.position != originalPosition || object.size != originalSize
             || !qFuzzyCompare(object.rotation, originalRotation)
-            || viewport.m_isResizingObject) {
+            || viewport.m_objectTool->m_isResizingObject) {
             printf("FAILED: resize cancellation did not restore transform\n");
             return false;
         }
 
         object.position = QPointF(900, 900);
-        viewport.m_objectOriginalPositions.insert(object.id, originalPosition);
-        viewport.m_isDraggingObjects = true;
-        viewport.m_pointerActive = true;
-        viewport.deselectAllObjects();
-        if (object.position != originalPosition || !viewport.m_selectedObjects.isEmpty()
-            || viewport.m_isDraggingObjects || viewport.m_pointerActive) {
+        viewport.m_objectTool->m_objectOriginalPositions.insert(object.id, originalPosition);
+        viewport.m_objectTool->m_isDraggingObjects = true;
+        viewport.m_input.m_pointerActive = true;
+        viewport.m_objectTool->deselectAllObjects();
+        if (object.position != originalPosition || !viewport.m_objectTool->m_selectedObjects.isEmpty()
+            || viewport.m_objectTool->m_isDraggingObjects || viewport.m_input.m_pointerActive) {
             printf("FAILED: deselection did not roll back the live drag\n");
             return false;
         }
 
-        viewport.beginObjectPointerGesture(press);
-        viewport.m_pointerActive = true;
-        viewport.m_activeSource = PointerEvent::Mouse;
-        viewport.m_isCreatingTextBox = true;
+        viewport.m_objectTool->beginObjectPointerGesture(press);
+        viewport.m_input.m_pointerActive = true;
+        viewport.m_input.m_activeSource = PointerEvent::Mouse;
+        viewport.m_objectTool->m_isCreatingTextBox = true;
         QFocusEvent focusOut(QEvent::FocusOut);
         viewport.focusOutEvent(&focusOut);
-        if (viewport.m_isCreatingTextBox || viewport.m_pointerActive
-            || viewport.m_objectGestureButton != Qt::NoButton) {
+        if (viewport.m_objectTool->m_isCreatingTextBox || viewport.m_input.m_pointerActive
+            || viewport.m_objectTool->m_objectGestureButton != Qt::NoButton) {
             printf("FAILED: focus loss did not cancel the object gesture\n");
             return false;
         }
@@ -1114,7 +1651,7 @@ public:
         DocumentViewport noDocumentViewport;
         ImageObject unplaceableImage;
         unplaceableImage.setPixmap(QPixmap(100, 100));
-        if (noDocumentViewport.prepareFreshImageForInsertion(unplaceableImage)) {
+        if (noDocumentViewport.m_objectTool->prepareFreshImageForInsertion(unplaceableImage)) {
             printf("FAILED: image preparation should reject missing insertion bounds\n");
             return false;
         }
@@ -1273,7 +1810,7 @@ public:
         DocumentViewport viewport;
         viewport.resize(800, 600);
         viewport.setDocument(undoDoc.get());
-        viewport.insertPreparedImage(decoded, jpegBytes, "jpeg");
+        viewport.m_objectTool->insertPreparedImage(decoded, jpegBytes, "jpeg");
         if (viewport.m_undoStack.isEmpty()
             || viewport.m_undoStack.top().objectImageEncodedData != jpegBytes
             || viewport.m_undoStack.top().objectData.contains("embeddedImageData")) {
@@ -1339,13 +1876,13 @@ public:
         viewport.setDocument(doc.get());
         
         QSizeF docPageSize = doc->pageSizeAt(0);
-        QPointF clamped = viewport.clampObjectPositionToPage(0, QPointF(-50, -50),
+        QPointF clamped = viewport.m_objectTool->clampObjectPositionToPage(0, QPointF(-50, -50),
                                                              QSizeF(40, 40));
         if (clamped != QPointF(0, 0)) {
             printf("FAILED: paged wrapper should clamp to the page origin\n");
             return false;
         }
-        clamped = viewport.clampObjectPositionToPage(
+        clamped = viewport.m_objectTool->clampObjectPositionToPage(
             0, QPointF(docPageSize.width() + 100, 0), QSizeF(40, 40));
         if (!qFuzzyCompare(clamped.x(), docPageSize.width() - 40.0)) {
             printf("FAILED: paged wrapper should clamp to the right edge\n");
@@ -1356,7 +1893,7 @@ public:
         auto edgelessDoc = Document::createNew("Edgeless Test", Document::Mode::Edgeless);
         viewport.setDocument(edgelessDoc.get());
         QPointF farOut(-5000, 9000);
-        if (viewport.clampObjectPositionToPage(0, farOut, QSizeF(40, 40)) != farOut) {
+        if (viewport.m_objectTool->clampObjectPositionToPage(0, farOut, QSizeF(40, 40)) != farOut) {
             printf("FAILED: edgeless mode should not clamp\n");
             return false;
         }
@@ -1376,10 +1913,10 @@ public:
         viewport.setDocument(doc.get());
 
         const QPointF start(300.0, 240.0);
-        const QRectF clickRect = viewport.proposedTextBoxCreationRect(
+        const QRectF clickRect = viewport.m_objectTool->proposedTextBoxCreationRect(
             start, QPointF(start.x() + 2.0, start.y() + 500.0), 0);
         const QRectF clickRectOtherY =
-            viewport.proposedTextBoxCreationRect(
+            viewport.m_objectTool->proposedTextBoxCreationRect(
                 start, QPointF(start.x() + 2.0, start.y() - 500.0), 0);
         if (!qFuzzyCompare(clickRect.width(),
                            TextBoxObject::DEFAULT_CREATION_WIDTH)
@@ -1391,9 +1928,9 @@ public:
             return false;
         }
 
-        const QRectF dragRect = viewport.proposedTextBoxCreationRect(
+        const QRectF dragRect = viewport.m_objectTool->proposedTextBoxCreationRect(
             start, QPointF(570.0, 740.0), 0);
-        const QRectF dragRectOtherY = viewport.proposedTextBoxCreationRect(
+        const QRectF dragRectOtherY = viewport.m_objectTool->proposedTextBoxCreationRect(
             start, QPointF(570.0, -400.0), 0);
         if (!qFuzzyCompare(dragRect.width(), 270.0)
             || !qFuzzyCompare(dragRect.left(), start.x())
@@ -1420,34 +1957,34 @@ public:
             return false;
         }
 
-        viewport.m_selectedObjects = {textBox};
+        viewport.m_objectTool->m_selectedObjects = {textBox};
         textBox->rotation = 0.0;
-        const QRectF bounds = viewport.objectBoundsInViewport(textBox);
-        if (!viewport.hasActiveInlineTextEdit()
-            || !viewport.m_inlineTextBoxEditor
-            || viewport.objectHandleAtPoint(
+        const QRectF bounds = viewport.m_objectTool->objectBoundsInViewport(textBox);
+        if (!viewport.m_textBoxes->hasActiveInlineTextEdit()
+            || !viewport.m_textBoxes->m_inlineTextBoxEditor
+            || viewport.m_objectTool->objectHandleAtPoint(
                 QPointF(bounds.left(), bounds.center().y()))
                 != DocumentViewport::HandleHit::None) {
             printf("FAILED: new text box did not enter handle-free inline editing\n");
             return false;
         }
-        viewport.handleInlineTextSourceChanged(QStringLiteral("Text"));
+        viewport.m_textBoxes->handleInlineTextSourceChanged(QStringLiteral("Text"));
         viewport.commitInlineTextEdit();
-        if (viewport.hasActiveInlineTextEdit() || !viewport.canUndo()) {
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit() || !viewport.canUndo()) {
             printf("FAILED: new text box edit did not commit one insert action\n");
             return false;
         }
         const QRectF committedBounds =
-            viewport.objectBoundsInViewport(textBox);
-        if (viewport.objectHandleAtPoint(
+            viewport.m_objectTool->objectBoundsInViewport(textBox);
+        if (viewport.m_objectTool->objectHandleAtPoint(
                 QPointF(committedBounds.left(),
                         committedBounds.center().y()))
                 != DocumentViewport::HandleHit::Left
-            || viewport.objectHandleAtPoint(
+            || viewport.m_objectTool->objectHandleAtPoint(
                 QPointF(committedBounds.right(),
                         committedBounds.center().y()))
                 != DocumentViewport::HandleHit::Right
-            || viewport.objectHandleAtPoint(
+            || viewport.m_objectTool->objectHandleAtPoint(
                 QPointF(committedBounds.center().x(),
                         committedBounds.bottom()))
                 != DocumentViewport::HandleHit::None) {
@@ -1460,9 +1997,9 @@ public:
         ocr->size = QSizeF(180.0, 80.0);
         OcrTextObject* ocrRaw = ocr.get();
         page->addObject(std::move(ocr));
-        viewport.m_selectedObjects = {ocrRaw};
-        const QRectF ocrBounds = viewport.objectBoundsInViewport(ocrRaw);
-        if (viewport.objectHandleAtPoint(
+        viewport.m_objectTool->m_selectedObjects = {ocrRaw};
+        const QRectF ocrBounds = viewport.m_objectTool->objectBoundsInViewport(ocrRaw);
+        if (viewport.m_objectTool->objectHandleAtPoint(
                 QPointF(ocrBounds.center().x(), ocrBounds.bottom()))
                 != DocumentViewport::HandleHit::Bottom) {
             printf("FAILED: OCR resize handles changed\n");
@@ -1471,22 +2008,22 @@ public:
 
         auto prepareResize = [&](TextBoxObject* box,
                                  DocumentViewport::HandleHit handle) {
-            viewport.m_selectedObjects = {box};
-            viewport.m_isResizingObject = true;
-            viewport.m_objectResizeHandle = handle;
-            viewport.m_resizeOriginalSize = box->size;
-            viewport.m_resizeOriginalPosition = box->position;
-            viewport.m_resizeOriginalRotation = box->rotation;
-            viewport.m_resizeObjectPageIndex = 0;
-            viewport.m_hasResizeTextBoxState = true;
-            viewport.m_textBoxResizeActivated = false;
-            viewport.m_textBoxResizeChanged = false;
-            viewport.m_resizeOriginalTextBoxState = box->captureState();
-            viewport.m_resizeBaseTextBoxState =
-                viewport.m_resizeOriginalTextBoxState;
-            viewport.m_resizeLastAcceptedTextBoxState =
-                viewport.m_resizeOriginalTextBoxState;
-            viewport.m_resizeObjectDocCenter =
+            viewport.m_objectTool->m_selectedObjects = {box};
+            viewport.m_objectTool->m_isResizingObject = true;
+            viewport.m_objectTool->m_objectResizeHandle = handle;
+            viewport.m_objectTool->m_resizeOriginalSize = box->size;
+            viewport.m_objectTool->m_resizeOriginalPosition = box->position;
+            viewport.m_objectTool->m_resizeOriginalRotation = box->rotation;
+            viewport.m_objectTool->m_resizeObjectPageIndex = 0;
+            viewport.m_objectTool->m_hasResizeTextBoxState = true;
+            viewport.m_objectTool->m_textBoxResizeActivated = false;
+            viewport.m_objectTool->m_textBoxResizeChanged = false;
+            viewport.m_objectTool->m_resizeOriginalTextBoxState = box->captureState();
+            viewport.m_objectTool->m_resizeBaseTextBoxState =
+                viewport.m_objectTool->m_resizeOriginalTextBoxState;
+            viewport.m_objectTool->m_resizeLastAcceptedTextBoxState =
+                viewport.m_objectTool->m_resizeOriginalTextBoxState;
+            viewport.m_objectTool->m_resizeObjectDocCenter =
                 viewport.pagePosition(0) + box->position
                 + QPointF(box->size.width() / 2.0,
                           box->size.height() / 2.0);
@@ -1496,7 +2033,7 @@ public:
             const QPointF delta(localX * qCos(radians),
                                 localX * qSin(radians));
             return viewport.documentToViewport(
-                viewport.m_resizeObjectDocCenter + delta);
+                viewport.m_objectTool->m_resizeObjectDocCenter + delta);
         };
 
         textBox->text = QStringLiteral(
@@ -1506,9 +2043,9 @@ public:
         textBox->reflowToWidth(220.0);
         const TextBoxState beforeResize = textBox->captureState();
         prepareResize(textBox, DocumentViewport::HandleHit::Right);
-        viewport.updateObjectResize(pointerForLocalX(textBox, 190.0));
+        viewport.m_objectTool->updateObjectResize(pointerForLocalX(textBox, 190.0));
         const TextBoxState afterResize = textBox->captureState();
-        if (!viewport.m_textBoxResizeChanged
+        if (!viewport.m_objectTool->m_textBoxResizeChanged
             || !qFuzzyCompare(afterResize.size.width(), 300.0)
             || !qFuzzyCompare(afterResize.fontSize, beforeResize.fontSize)) {
             printf("FAILED: width resize changed font size or wrong width\n");
@@ -1531,7 +2068,7 @@ public:
             return false;
         }
 
-        viewport.cancelObjectPointerGesture();
+        viewport.m_objectTool->cancelObjectPointerGesture();
         if (textBox->captureState().textLayoutVersion
                 != beforeResize.textLayoutVersion
             || textBox->position != beforeResize.position
@@ -1552,13 +2089,13 @@ public:
             ++pageModifiedSignals;
         });
         prepareResize(textBox, DocumentViewport::HandleHit::Right);
-        viewport.updateObjectResize(pointerForLocalX(textBox, 190.0));
+        viewport.m_objectTool->updateObjectResize(pointerForLocalX(textBox, 190.0));
         const TextBoxState committedResize = textBox->captureState();
-        viewport.pushObjectResizeUndo(
+        viewport.m_objectTool->pushObjectResizeUndo(
             textBox, beforeResize.position, beforeResize.size,
             beforeResize.rotation, true, &beforeResize);
-        viewport.m_isResizingObject = false;
-        viewport.m_hasResizeTextBoxState = false;
+        viewport.m_objectTool->m_isResizingObject = false;
+        viewport.m_objectTool->m_hasResizeTextBoxState = false;
         viewport.undo();
         if (textBox->position != beforeResize.position
             || textBox->size != beforeResize.size
@@ -1586,13 +2123,13 @@ public:
         legacy.rotation = 0.0;
         textBox->applyState(legacy);
         prepareResize(textBox, DocumentViewport::HandleHit::Right);
-        viewport.updateObjectResize(pointerForLocalX(textBox, 160.0));
+        viewport.m_objectTool->updateObjectResize(pointerForLocalX(textBox, 160.0));
         if (textBox->textLayoutVersion
             != TextBoxObject::CURRENT_TEXT_LAYOUT_VERSION) {
             printf("FAILED: legacy box did not convert on width resize\n");
             return false;
         }
-        viewport.cancelObjectPointerGesture();
+        viewport.m_objectTool->cancelObjectPointerGesture();
         if (textBox->textLayoutVersion != 0
             || !qFuzzyCompare(textBox->fontSize, legacy.fontSize)
             || textBox->position != legacy.position
@@ -1610,16 +2147,16 @@ public:
             50.0, page->size.height() - textBox->size.height());
         const TextBoxState beforeRejected = textBox->captureState();
         prepareResize(textBox, DocumentViewport::HandleHit::Right);
-        viewport.updateObjectResize(pointerForLocalX(
+        viewport.m_objectTool->updateObjectResize(pointerForLocalX(
             textBox, TextBoxObject::MINIMUM_WIDTH
                 - beforeRejected.size.width() / 2.0));
         if (textBox->position != beforeRejected.position
             || textBox->size != beforeRejected.size
-            || viewport.m_objectGeometryFeedbackText.isEmpty()) {
+            || viewport.m_objectTool->m_objectGeometryFeedbackText.isEmpty()) {
             printf("FAILED: page-bottom resize was not atomically rejected\n");
             return false;
         }
-        viewport.cancelObjectPointerGesture();
+        viewport.m_objectTool->cancelObjectPointerGesture();
 
         TextBoxState overflowing = beforeRejected;
         overflowing.position.setY(page->size.height()
@@ -1639,7 +2176,7 @@ public:
         auto edgeless =
             Document::createNew("Text edgeless", Document::Mode::Edgeless);
         viewport.setDocument(edgeless.get());
-        const QRectF uncapped = viewport.proposedTextBoxCreationRect(
+        const QRectF uncapped = viewport.m_objectTool->proposedTextBoxCreationRect(
             QPointF(10.0, 20.0), QPointF(5010.0, 9999.0), -1);
         if (!qFuzzyCompare(uncapped.width(), 5000.0)) {
             printf("FAILED: edgeless creation width was capped\n");
@@ -1659,26 +2196,26 @@ public:
         originTile->addObject(std::move(tileText));
         const TextBoxState tileOldState = tileTextRaw->captureState();
 
-        viewport.m_selectedObjects = {tileTextRaw};
-        viewport.m_isResizingObject = true;
-        viewport.m_objectResizeHandle =
+        viewport.m_objectTool->m_selectedObjects = {tileTextRaw};
+        viewport.m_objectTool->m_isResizingObject = true;
+        viewport.m_objectTool->m_objectResizeHandle =
             DocumentViewport::HandleHit::Left;
-        viewport.m_resizeOriginalSize = tileTextRaw->size;
-        viewport.m_resizeOriginalPosition = tileTextRaw->position;
-        viewport.m_resizeOriginalRotation = tileTextRaw->rotation;
-        viewport.m_resizeObjectPageIndex = -1;
-        viewport.m_dragObjectTileCoord = {0, 0};
-        viewport.m_hasResizeTextBoxState = true;
-        viewport.m_textBoxResizeActivated = false;
-        viewport.m_textBoxResizeChanged = false;
-        viewport.m_resizeOriginalTextBoxState = tileOldState;
-        viewport.m_resizeBaseTextBoxState = tileOldState;
-        viewport.m_resizeLastAcceptedTextBoxState = tileOldState;
-        viewport.m_resizeObjectDocCenter =
+        viewport.m_objectTool->m_resizeOriginalSize = tileTextRaw->size;
+        viewport.m_objectTool->m_resizeOriginalPosition = tileTextRaw->position;
+        viewport.m_objectTool->m_resizeOriginalRotation = tileTextRaw->rotation;
+        viewport.m_objectTool->m_resizeObjectPageIndex = -1;
+        viewport.m_objectTool->m_dragObjectTileCoord = {0, 0};
+        viewport.m_objectTool->m_hasResizeTextBoxState = true;
+        viewport.m_objectTool->m_textBoxResizeActivated = false;
+        viewport.m_objectTool->m_textBoxResizeChanged = false;
+        viewport.m_objectTool->m_resizeOriginalTextBoxState = tileOldState;
+        viewport.m_objectTool->m_resizeBaseTextBoxState = tileOldState;
+        viewport.m_objectTool->m_resizeLastAcceptedTextBoxState = tileOldState;
+        viewport.m_objectTool->m_resizeObjectDocCenter =
             tileTextRaw->position
             + QPointF(tileTextRaw->size.width() / 2.0,
                       tileTextRaw->size.height() / 2.0);
-        viewport.updateObjectResize(pointerForLocalX(
+        viewport.m_objectTool->updateObjectResize(pointerForLocalX(
             tileTextRaw,
             tileOldState.size.width() / 2.0
                 - TextBoxObject::MINIMUM_WIDTH));
@@ -1687,7 +2224,7 @@ public:
             printf("FAILED: left resize did not cross tile boundary\n");
             return false;
         }
-        viewport.relocateObjectsToCorrectTiles();
+        viewport.m_objectTool->relocateObjectsToCorrectTiles();
         const auto newTileCoord =
             edgeless->tileCoordForPoint(QPointF(
                 Document::EDGELESS_TILE_SIZE + 1.0, 80.0));
@@ -1698,11 +2235,11 @@ public:
             return false;
         }
         const TextBoxState tileNewState = tileTextRaw->captureState();
-        viewport.pushObjectResizeUndo(
+        viewport.m_objectTool->pushObjectResizeUndo(
             tileTextRaw, tileOldState.position, tileOldState.size,
             tileOldState.rotation, true, &tileOldState);
-        viewport.m_isResizingObject = false;
-        viewport.m_hasResizeTextBoxState = false;
+        viewport.m_objectTool->m_isResizingObject = false;
+        viewport.m_objectTool->m_hasResizeTextBoxState = false;
         viewport.undo();
         originTile = edgeless->getTile(0, 0);
         if (!originTile || !originTile->objectById(tileTextRaw->id)
@@ -1753,7 +2290,7 @@ public:
         auto* box = page->objects.empty()
             ? nullptr
             : dynamic_cast<TextBoxObject*>(page->objects.back().get());
-        if (!box || !viewport.hasActiveInlineTextEdit()
+        if (!box || !viewport.m_textBoxes->hasActiveInlineTextEdit()
             || !viewport.m_undoStack.isEmpty())
             return fail("new box was not a deferred inline session");
 
@@ -1761,7 +2298,7 @@ public:
         const qreal initialHeight = box->size.height();
         const QString initialSource =
             QStringLiteral("# Heading\nFirst line\nSecond line");
-        viewport.m_inlineTextBoxEditor->editor()->insertPlainText(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->insertPlainText(
             initialSource);
         if (box->text != initialSource
             || box->size.height() <= initialHeight)
@@ -1771,31 +2308,31 @@ public:
             return fail("live keystrokes emitted commit invalidation");
 
         const QRect editorGeometry =
-            viewport.m_inlineTextBoxEditor->geometry();
+            viewport.m_textBoxes->m_inlineTextBoxEditor->geometry();
         box->rotation = 18.0;
-        viewport.updateInlineTextEditorGeometry();
+        viewport.m_textBoxes->updateInlineTextEditorGeometry();
         const QRect rotatedGeometry =
-            viewport.m_inlineTextBoxEditor->geometry();
+            viewport.m_textBoxes->m_inlineTextBoxEditor->geometry();
         viewport.setZoomLevel(1.25);
         if (rotatedGeometry == editorGeometry
-            || viewport.m_inlineTextBoxEditor->geometry()
+            || viewport.m_textBoxes->m_inlineTextBoxEditor->geometry()
                 == rotatedGeometry)
             return fail("editor geometry did not track rotation/zoom");
 
         const QString beforeLocalUndo = box->text;
-        viewport.m_inlineTextBoxEditor->editor()->insertPlainText(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->insertPlainText(
             QStringLiteral(" extra"));
-        viewport.m_inlineTextBoxEditor->editor()->undo();
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->undo();
         if (box->text != beforeLocalUndo
-            || !viewport.hasActiveInlineTextEdit())
+            || !viewport.m_textBoxes->hasActiveInlineTextEdit())
             return fail("local editor undo escaped the edit session");
 
         QKeyEvent commitKey(
             QEvent::KeyPress, Qt::Key_Return,
             Qt::ControlModifier);
         QApplication::sendEvent(
-            viewport.m_inlineTextBoxEditor->editor(), &commitKey);
-        if (viewport.hasActiveInlineTextEdit()
+            viewport.m_textBoxes->m_inlineTextBoxEditor->editor(), &commitKey);
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit()
             || viewport.m_undoStack.size() != 1
             || viewport.m_undoStack.top().type
                 != UndoAction::ObjectInsert
@@ -1814,9 +2351,9 @@ public:
 
         const TextBoxState editStart = box->captureState();
         viewport.startInlineTextEdit(box, false);
-        viewport.m_inlineTextBoxEditor->editor()->moveCursor(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->moveCursor(
             QTextCursor::End);
-        viewport.m_inlineTextBoxEditor->editor()->insertPlainText(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->insertPlainText(
             QStringLiteral("\nThird line"));
         const TextBoxState editEnd = box->captureState();
         documentSpy.clear();
@@ -1832,12 +2369,12 @@ public:
             return fail("existing edit was not one full-state transaction");
         viewport.undo();
         box = dynamic_cast<TextBoxObject*>(page->objectById(boxId));
-        if (!box || !DocumentViewport::textBoxStatesEqual(
+        if (!box || !TextBoxController::textBoxStatesEqual(
                         box->captureState(), editStart))
             return fail("text edit undo did not restore full state");
         viewport.redo();
         box = dynamic_cast<TextBoxObject*>(page->objectById(boxId));
-        if (!box || !DocumentViewport::textBoxStatesEqual(
+        if (!box || !TextBoxController::textBoxStatesEqual(
                         box->captureState(), editEnd))
             return fail("text edit redo did not restore full state");
 
@@ -1846,25 +2383,26 @@ public:
             page->size.height() - box->size.height());
         const TextBoxState overflowStart = box->captureState();
         viewport.startInlineTextEdit(box, false);
-        auto* editor = viewport.m_inlineTextBoxEditor->editor();
+        auto* editor = viewport.m_textBoxes->m_inlineTextBoxEditor->editor();
         editor->moveCursor(QTextCursor::End);
         const int caretBeforeReject =
             editor->textCursor().position();
         editor->insertPlainText(
             QStringLiteral("\nRejected line\nRejected line"));
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 box->captureState(), overflowStart)
             || editor->toPlainText() != overflowStart.text
             || editor->textCursor().position()
                 != caretBeforeReject
-            || viewport.m_objectGeometryFeedbackText.isEmpty())
+            || viewport.m_objectTool->m_objectGeometryFeedbackText.isEmpty())
             return fail("paged overflow was not rejected atomically");
-        viewport.cancelInlineTextEdit();
+        viewport.m_textBoxes->cancelInlineTextEdit();
+        box->position.setY(140.0);  // room for what follows, whatever the font
 
         viewport.startInlineTextEdit(box, false);
-        viewport.m_inlineTextBoxEditor->editor()->moveCursor(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->moveCursor(
             QTextCursor::End);
-        viewport.m_inlineTextBoxEditor->editor()->insertPlainText(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->insertPlainText(
             QStringLiteral(" outside"));
         const QPointF outsidePoint(2.0, 2.0);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -1878,7 +2416,7 @@ public:
             Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
 #endif
         viewport.mousePressEvent(&outsidePress);
-        if (viewport.hasActiveInlineTextEdit()
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit()
             || viewport.m_undoStack.top().type
                 != UndoAction::ObjectTextEdit)
             return fail("outside canvas click did not commit");
@@ -1893,8 +2431,8 @@ public:
         viewport.startInlineTextEdit(legacyRaw, false);
         if (!legacyRaw->usesCurrentLayout())
             return fail("legacy box did not upgrade on edit entry");
-        viewport.cancelInlineTextEdit();
-        if (!DocumentViewport::textBoxStatesEqual(
+        viewport.m_textBoxes->cancelInlineTextEdit();
+        if (!TextBoxController::textBoxStatesEqual(
                 legacyRaw->captureState(), legacyStart))
             return fail("legacy edit cancellation did not restore version 0");
 
@@ -1907,7 +2445,7 @@ public:
         QKeyEvent cancelKey(
             QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QApplication::sendEvent(
-            viewport.m_inlineTextBoxEditor->editor(), &cancelKey);
+            viewport.m_textBoxes->m_inlineTextBoxEditor->editor(), &cancelKey);
         if (static_cast<int>(page->objects.size())
                 != objectCountBeforeEmpty
             || viewport.m_undoStack.size()
@@ -1915,14 +2453,14 @@ public:
             return fail("empty new-box cancellation created history");
 
         box = dynamic_cast<TextBoxObject*>(page->objectById(boxId));
-        viewport.m_selectedObjects = {box};
+        viewport.m_objectTool->m_selectedObjects = {box};
         viewport.startInlineTextEdit(box, false);
-        viewport.m_inlineTextBoxEditor->editor()->moveCursor(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->moveCursor(
             QTextCursor::End);
-        viewport.m_inlineTextBoxEditor->editor()->insertPlainText(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->insertPlainText(
             QStringLiteral(" draft"));
-        viewport.deleteSelectedObjects();
-        if (viewport.hasActiveInlineTextEdit()
+        viewport.m_objectTool->deleteSelectedObjects();
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit()
             || page->objectById(boxId)
             || viewport.m_undoStack.top().type
                 != UndoAction::ObjectDelete)
@@ -1934,12 +2472,12 @@ public:
 
         viewport.setCurrentTool(ToolType::ObjectSelect);
         viewport.startInlineTextEdit(box, false);
-        viewport.m_inlineTextBoxEditor->editor()->moveCursor(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->moveCursor(
             QTextCursor::End);
-        viewport.m_inlineTextBoxEditor->editor()->insertPlainText(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->insertPlainText(
             QStringLiteral(" tool"));
         viewport.setCurrentTool(ToolType::Pen);
-        if (viewport.hasActiveInlineTextEdit()
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit()
             || !box->text.endsWith(QStringLiteral(" tool"))
             || viewport.m_undoStack.top().type
                 != UndoAction::ObjectTextEdit)
@@ -1951,15 +2489,15 @@ public:
         OcrTextObject* ocrRaw = ocr.get();
         page->addObject(std::move(ocr));
         viewport.startInlineTextEdit(ocrRaw, false);
-        if (viewport.hasActiveInlineTextEdit())
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit())
             return fail("OCR object entered user inline editor");
 
-        viewport.m_selectedObjects.clear();
+        viewport.m_objectTool->m_selectedObjects.clear();
         viewport.startInlineTextEdit(box, false);
         page->removeObject(boxId);
-        viewport.handleInlineTextSourceChanged(
+        viewport.m_textBoxes->handleInlineTextSourceChanged(
             QStringLiteral("stale target"));
-        if (viewport.hasActiveInlineTextEdit())
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit())
             return fail("missing target did not tear down safely");
 
         auto edgeless = Document::createNew(
@@ -1967,17 +2505,17 @@ public:
         viewport.setDocument(edgeless.get());
         viewport.createTextBoxAtRect(
             -1, QRectF(20.0, 20.0, 100.0, 1.0), QPointF());
-        auto* tileBox = viewport.resolveInlineTextBox();
+        auto* tileBox = viewport.m_textBoxes->resolveInlineTextBox();
         if (!tileBox)
             return fail("edgeless inline target was not resolvable");
         const QString manyLines =
             QStringLiteral("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl");
-        viewport.m_inlineTextBoxEditor->editor()->insertPlainText(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->insertPlainText(
             manyLines);
         if (tileBox->text != manyLines
             || tileBox->size.height() <= initialHeight)
             return fail("edgeless growth was incorrectly capped");
-        viewport.cancelInlineTextEdit();
+        viewport.m_textBoxes->cancelInlineTextEdit();
         viewport.setDocument(nullptr);
 
         printf("PASSED\n");
@@ -2012,12 +2550,12 @@ public:
         page->addObject(std::move(object));
 
         viewport.selectObject(box, false);
-        if (!viewport.m_textBoxFormatBar
-            || viewport.m_textBoxFormatBar->isHidden()
-            || viewport.m_textBoxFormatBar->parentWidget() != &viewport)
+        if (!viewport.m_textBoxes->m_textBoxFormatBar
+            || viewport.m_textBoxes->m_textBoxFormatBar->isHidden()
+            || viewport.m_textBoxes->m_textBoxFormatBar->parentWidget() != &viewport)
             return fail("single user text box did not show owned bar");
         auto* fontControl =
-            viewport.m_textBoxFormatBar
+            viewport.m_textBoxes->m_textBoxFormatBar
                 ->findChild<QFontComboBox*>();
         if (!fontControl || fontControl->count() < 2
             || fontControl->currentFont().family().isEmpty()
@@ -2063,13 +2601,13 @@ public:
         box->fontFamily = alternateFamily;
         viewport.startInlineTextEdit(box, false);
         const QString editedFamily =
-            viewport.m_inlineTextBoxEditor->editor()->font().family();
-        viewport.cancelInlineTextEdit();
+            viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->font().family();
+        viewport.m_textBoxes->cancelInlineTextEdit();
         box->fontFamily.clear();
         viewport.startInlineTextEdit(box, false);
         const QString fallbackFamily =
-            viewport.m_inlineTextBoxEditor->editor()->font().family();
-        viewport.cancelInlineTextEdit();
+            viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->font().family();
+        viewport.m_textBoxes->cancelInlineTextEdit();
         if (editedFamily.compare(alternateFamily, Qt::CaseInsensitive) != 0
             || fallbackFamily.compare(QApplication::font().family(),
                                       Qt::CaseInsensitive) != 0)
@@ -2079,40 +2617,41 @@ public:
         viewport.m_redoStack.clear();
         if (!QRect(8, 8, viewport.width() - 16,
                    viewport.height() - 16)
-                 .contains(viewport.m_textBoxFormatBar->geometry()))
+                 .contains(viewport.m_textBoxes->m_textBoxFormatBar->geometry()))
             return fail("format bar was not clamped to viewport");
 
         // The drag snapshot is the canvas alone. The capture used to hide the
         // bars by hand to achieve that; grabOpaqueViewport() now leaves every
         // child out, so the bar stays live across the capture and its
         // visibility cannot change the result.
-        viewport.captureObjectDragBackground();
-        if (viewport.m_textBoxFormatBar->isHidden()
-            || viewport.m_objectDragBackgroundSnapshot.isNull())
+        viewport.m_objectTool->captureObjectDragBackground();
+        if (viewport.m_textBoxes->m_textBoxFormatBar->isHidden()
+            || viewport.m_objectTool->m_objectDragBackgroundSnapshot.isNull()
+                == viewport.activeRenderer().supportsSnapshots())
             return fail("drag capture disturbed the live format bar");
-        viewport.m_textBoxFormatBar->hide();
-        viewport.m_skipSelectedObjectRendering = true;
+        viewport.m_textBoxes->m_textBoxFormatBar->hide();
+        viewport.m_objectTool->m_skipSelectedObjectRendering = true;
         const QPixmap expectedDragBackground = viewport.grabOpaqueViewport();
-        viewport.m_skipSelectedObjectRendering = false;
-        viewport.m_textBoxFormatBar->show();
+        viewport.m_objectTool->m_skipSelectedObjectRendering = false;
+        viewport.m_textBoxes->m_textBoxFormatBar->show();
         viewport.updateTextBoxFormatBarGeometry();
-        if (viewport.m_objectDragBackgroundSnapshot.toImage()
+        if (viewport.m_objectTool->m_objectDragBackgroundSnapshot.toImage()
                 != expectedDragBackground.toImage())
             return fail("drag snapshot retained the live format bar");
-        viewport.m_objectDragBackgroundSnapshot = QPixmap();
-        viewport.m_dragObjectRenderedCache = QPixmap();
+        viewport.m_objectTool->m_objectDragBackgroundSnapshot = QPixmap();
+        viewport.m_objectTool->m_dragObjectRenderedCache = QPixmap();
 
         const QRect initialBarGeometry =
-            viewport.m_textBoxFormatBar->geometry();
+            viewport.m_textBoxes->m_textBoxFormatBar->geometry();
         viewport.setZoomLevel(1.2);
-        if (viewport.m_textBoxFormatBar->geometry()
+        if (viewport.m_textBoxes->m_textBoxFormatBar->geometry()
                 == initialBarGeometry)
             return fail("format bar did not track zoom");
         box->rotation = 25.0;
         viewport.updateTextBoxFormatBarGeometry();
         if (!QRect(8, 8, viewport.width() - 16,
                    viewport.height() - 16)
-                 .contains(viewport.m_textBoxFormatBar->geometry()))
+                 .contains(viewport.m_textBoxes->m_textBoxFormatBar->geometry()))
             return fail("rotated format bar placement overflowed");
 
         const TextBoxState placementState = box->captureState();
@@ -2120,20 +2659,20 @@ public:
         box->position = QPointF(0.0, 0.0);
         box->size = QSizeF(100.0, page->size.height());
         viewport.updateTextBoxFormatBarGeometry();
-        if (viewport.m_textBoxFormatBar->geometry().left()
-                < viewport.objectBoundsInViewport(box).right())
+        if (viewport.m_textBoxes->m_textBoxFormatBar->geometry().left()
+                < viewport.m_objectTool->objectBoundsInViewport(box).right())
             return fail("format bar did not choose right-side placement");
         box->position.setX(page->size.width() - box->size.width());
         viewport.updateTextBoxFormatBarGeometry();
-        if (viewport.m_textBoxFormatBar->geometry().right()
-                > viewport.objectBoundsInViewport(box).left())
+        if (viewport.m_textBoxes->m_textBoxFormatBar->geometry().right()
+                > viewport.m_objectTool->objectBoundsInViewport(box).left())
             return fail("format bar did not choose left-side placement");
         box->position = QPointF(0.0, 0.0);
         box->size = page->size;
         viewport.updateTextBoxFormatBarGeometry();
         if (!QRect(8, 8, viewport.width() - 16,
                    viewport.height() - 16)
-                 .contains(viewport.m_textBoxFormatBar->geometry()))
+                 .contains(viewport.m_textBoxes->m_textBoxFormatBar->geometry()))
             return fail("least-overflow placement was not clamped");
         box->applyState(placementState);
         viewport.updateTextBoxFormatBarGeometry();
@@ -2141,7 +2680,7 @@ public:
         viewport.updateTextBoxFormatBarGeometry();
         if (!QRect(8, 8, viewport.width() - 16,
                    viewport.height() - 16)
-                 .contains(viewport.m_textBoxFormatBar->geometry()))
+                 .contains(viewport.m_textBoxes->m_textBoxFormatBar->geometry()))
             return fail("narrow viewport did not clamp format bar");
         viewport.resize(1100, 820);
         viewport.updateTextBoxFormatBarGeometry();
@@ -2151,11 +2690,11 @@ public:
         OcrTextObject* ocrRaw = ocr.get();
         page->addObject(std::move(ocr));
         viewport.selectObject(ocrRaw, false);
-        if (!viewport.m_textBoxFormatBar->isHidden())
+        if (!viewport.m_textBoxes->m_textBoxFormatBar->isHidden())
             return fail("OCR object incorrectly showed format bar");
         viewport.selectObject(box, false);
         viewport.selectObject(ocrRaw, true);
-        if (!viewport.m_textBoxFormatBar->isHidden())
+        if (!viewport.m_textBoxes->m_textBoxFormatBar->isHidden())
             return fail("multi-selection incorrectly showed format bar");
         viewport.selectObject(box, false);
 
@@ -2181,25 +2720,25 @@ public:
                     + delta.y() * qCos(radians));
         };
         const QPointF anchoredTop = worldTopLeft(formatStart);
-        viewport.beginTextBoxFormatInteraction();
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontSize, 22.0);
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontFamily,
+        viewport.m_textBoxes->beginTextBoxFormatInteraction();
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontSize, 22.0);
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontFamily,
             QStringLiteral("Arial"));
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::Alignment,
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::Alignment,
             static_cast<int>(TextAlignment::Right));
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontColor,
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontColor,
             QColor(10, 20, 30));
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::BackgroundColor,
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::BackgroundColor,
             QColor(210, 200, 190, 170));
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::BackgroundOpacity, 91);
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::Border, false);
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::BackgroundOpacity, 91);
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::Border, false);
         if (documentSpy.count() || pageSpy.count()
             || layoutSpy.count() || !viewport.m_undoStack.isEmpty())
             return fail("format previews emitted persistent invalidation");
@@ -2221,43 +2760,43 @@ public:
             || !viewport.m_undoStack.top().objectHasTextBoxState
             || documentSpy.count() != 1 || pageSpy.count() != 1
             || layoutSpy.count() != 1
-            || !viewport.m_pendingThumbnailPages.contains(0))
+            || !viewport.m_objectTool->m_pendingThumbnailPages.contains(0))
             return fail("format interaction did not coalesce/invalidate once");
         auto* sizeControl =
-            viewport.m_textBoxFormatBar
+            viewport.m_textBoxes->m_textBoxFormatBar
                 ->findChild<QDoubleSpinBox*>();
         if (!sizeControl
             || qAbs(sizeControl->value() - 22.0) > 0.001)
             return fail("bar controls did not synchronize accepted state");
 
         viewport.undo();
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 box->captureState(), formatStart))
             return fail("format undo did not restore complete state");
         viewport.redo();
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 box->captureState(), formatEnd))
             return fail("format redo did not restore complete state");
 
         const int undoCount = viewport.m_undoStack.size();
-        viewport.beginTextBoxFormatInteraction();
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontSize, 31.0);
+        viewport.m_textBoxes->beginTextBoxFormatInteraction();
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontSize, 31.0);
         viewport.finishTextBoxFormatInteraction(false);
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 box->captureState(), formatEnd)
             || viewport.m_undoStack.size() != undoCount)
             return fail("cancelled format interaction created history");
-        viewport.beginTextBoxFormatInteraction();
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontSize,
+        viewport.m_textBoxes->beginTextBoxFormatInteraction();
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontSize,
             formatEnd.fontSize);
         viewport.finishTextBoxFormatInteraction(true);
         if (viewport.m_undoStack.size() != undoCount)
             return fail("net-zero format interaction created history");
 
         auto* opacityControl =
-            viewport.m_textBoxFormatBar->findChild<QSlider*>();
+            viewport.m_textBoxes->m_textBoxFormatBar->findChild<QSlider*>();
         if (!opacityControl)
             return fail("background opacity control was missing");
         const int beforeSliderUndo = viewport.m_undoStack.size();
@@ -2278,7 +2817,7 @@ public:
         viewport.redo();
 
         const auto swatches =
-            viewport.m_textBoxFormatBar
+            viewport.m_textBoxes->m_textBoxFormatBar
                 ->findChildren<ColorPresetButton*>();
         if (swatches.size() != 2)
             return fail("format color controls were missing");
@@ -2300,12 +2839,12 @@ public:
         clickSwatch(swatches.at(0));
         // A press that leaks to the canvas would clear the selection and
         // leave the transaction unowned, which silently drops every preview.
-        if (viewport.m_selectedObjects.size() != 1)
+        if (viewport.m_objectTool->m_selectedObjects.size() != 1)
             return fail("swatch click leaked to the canvas selection");
         auto* fontColorDialog =
-            viewport.m_textBoxFormatBar->findChild<QColorDialog*>();
+            viewport.m_textBoxes->m_textBoxFormatBar->findChild<QColorDialog*>();
         if (!fontColorDialog
-            || !viewport.m_textBoxFormatTransaction.active)
+            || !viewport.m_textBoxes->m_textBoxFormatTransaction.active)
             return fail("text color swatch click opened no dialog");
         const QColor pickedFontColor(24, 118, 210);
         fontColorDialog->setCurrentColor(pickedFontColor);
@@ -2316,7 +2855,7 @@ public:
         QApplication::processEvents();
         if (box->fontColor != pickedFontColor
             || viewport.m_undoStack.size() != beforeColorUndo + 1
-            || viewport.m_textBoxFormatTransaction.active)
+            || viewport.m_textBoxes->m_textBoxFormatTransaction.active)
             return fail("accepted text color was not committed once");
         const auto coloredLayout =
             TextBoxObject::buildLayout(box->layoutInput());
@@ -2333,7 +2872,7 @@ public:
         const int keptAlpha = box->backgroundColor.alpha();
         clickSwatch(swatches.at(1));
         auto* backgroundDialog =
-            viewport.m_textBoxFormatBar->findChild<QColorDialog*>();
+            viewport.m_textBoxes->m_textBoxFormatBar->findChild<QColorDialog*>();
         if (!backgroundDialog)
             return fail("background swatch click opened no dialog");
         const QColor pickedBackground(240, 200, 90);
@@ -2352,14 +2891,14 @@ public:
             swatches.first(), "editRequested",
             Qt::DirectConnection);
         QApplication::processEvents();
-        if (!viewport.m_textBoxFormatBar->hasOpenPopup()
-            || !viewport.m_textBoxFormatTransaction.active)
+        if (!viewport.m_textBoxes->m_textBoxFormatBar->hasOpenPopup()
+            || !viewport.m_textBoxes->m_textBoxFormatTransaction.active)
             return fail("color popup did not own a format interaction");
         viewport.selectObject(ocrRaw, false);
         QApplication::processEvents();
-        if (viewport.m_textBoxFormatBar->hasOpenPopup()
-            || viewport.m_textBoxFormatTransaction.active
-            || !viewport.m_textBoxFormatBar->isHidden())
+        if (viewport.m_textBoxes->m_textBoxFormatBar->hasOpenPopup()
+            || viewport.m_textBoxes->m_textBoxFormatTransaction.active
+            || !viewport.m_textBoxes->m_textBoxFormatBar->isHidden())
             return fail("selection replacement did not tear down popup");
         viewport.selectObject(box, false);
 
@@ -2368,14 +2907,14 @@ public:
         box->position.setY(
             page->size.height() - box->size.height());
         const TextBoxState overflowStart = box->captureState();
-        viewport.beginTextBoxFormatInteraction();
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontSize, 144.0);
+        viewport.m_textBoxes->beginTextBoxFormatInteraction();
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontSize, 144.0);
         viewport.finishTextBoxFormatInteraction(true);
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 box->captureState(), overflowStart)
             || viewport.m_undoStack.size() != beforeOverflowUndo
-            || viewport.m_objectGeometryFeedbackText.isEmpty())
+            || viewport.m_objectTool->m_objectGeometryFeedbackText.isEmpty())
             return fail("paged formatting overflow was not atomic");
 
         box->position = QPointF(160.0, 180.0);
@@ -2385,15 +2924,15 @@ public:
         pageSpy.clear();
         layoutSpy.clear();
         viewport.startInlineTextEdit(box, false);
-        viewport.m_inlineTextBoxEditor->editor()->moveCursor(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->moveCursor(
             QTextCursor::End);
-        viewport.m_inlineTextBoxEditor->editor()->insertPlainText(
+        viewport.m_textBoxes->m_inlineTextBoxEditor->editor()->insertPlainText(
             QStringLiteral("\nInline"));
-        viewport.beginTextBoxFormatInteraction();
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontSize, 19.0);
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::Alignment,
+        viewport.m_textBoxes->beginTextBoxFormatInteraction();
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontSize, 19.0);
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::Alignment,
             static_cast<int>(TextAlignment::Center));
         viewport.finishTextBoxFormatInteraction(true);
         if (!viewport.m_undoStack.isEmpty()
@@ -2412,11 +2951,11 @@ public:
             || layoutSpy.count() != 1)
             return fail("inline text/format did not merge into one action");
         viewport.undo();
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 box->captureState(), inlineStart))
             return fail("merged inline format undo was incomplete");
         viewport.redo();
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 box->captureState(), inlineEnd))
             return fail("merged inline format redo was incomplete");
 
@@ -2426,14 +2965,14 @@ public:
         QKeyEvent formatEscape(
             QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QApplication::sendEvent(sizeControl, &formatEscape);
-        if (!viewport.hasActiveInlineTextEdit()
+        if (!viewport.m_textBoxes->hasActiveInlineTextEdit()
             || qAbs(box->fontSize - beforeEscapeSize) > 0.001)
             return fail("Escape did not cancel only active formatting");
         QKeyEvent barCommit(
             QEvent::KeyPress, Qt::Key_Return,
             Qt::ControlModifier);
         QApplication::sendEvent(sizeControl, &barCommit);
-        if (viewport.hasActiveInlineTextEdit())
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit())
             return fail("Ctrl+Enter from format bar did not commit inline edit");
 
         auto legacy = std::make_unique<TextBoxObject>();
@@ -2444,23 +2983,23 @@ public:
         page->addObject(std::move(legacy));
         viewport.selectObject(legacyRaw, false);
         const TextBoxState legacyStart = legacyRaw->captureState();
-        viewport.beginTextBoxFormatInteraction();
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::Border, false);
+        viewport.m_textBoxes->beginTextBoxFormatInteraction();
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::Border, false);
         viewport.finishTextBoxFormatInteraction(false);
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 legacyRaw->captureState(), legacyStart))
             return fail("cancelled legacy format did not restore version 0");
-        viewport.beginTextBoxFormatInteraction();
-        viewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontSize, 18.0);
+        viewport.m_textBoxes->beginTextBoxFormatInteraction();
+        viewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontSize, 18.0);
         viewport.finishTextBoxFormatInteraction(true);
         if (!legacyRaw->usesCurrentLayout()
             || viewport.m_undoStack.top().objectOldTextBoxState
                    .textLayoutVersion != 0)
             return fail("legacy conversion was not in format undo");
         viewport.undo();
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 legacyRaw->captureState(), legacyStart))
             return fail("legacy format undo did not restore version 0");
 
@@ -2495,10 +3034,10 @@ public:
         TextBoxObject* secondBox = secondObject.get();
         secondDoc->page(0)->addObject(std::move(secondObject));
         secondViewport.selectObject(secondBox, false);
-        if (!secondViewport.m_textBoxFormatBar
-            || secondViewport.m_textBoxFormatBar
-                == viewport.m_textBoxFormatBar
-            || secondViewport.m_textBoxFormatBar->parentWidget()
+        if (!secondViewport.m_textBoxes->m_textBoxFormatBar
+            || secondViewport.m_textBoxes->m_textBoxFormatBar
+                == viewport.m_textBoxes->m_textBoxFormatBar
+            || secondViewport.m_textBoxes->m_textBoxFormatBar->parentWidget()
                 != &secondViewport)
             return fail("split viewports did not isolate format bars");
 
@@ -2520,16 +3059,16 @@ public:
         edgeTile->addObject(std::move(edgeObject));
         const TextBoxState edgeStart = edgeBox->captureState();
         edgeViewport.selectObject(edgeBox, false);
-        edgeViewport.beginTextBoxFormatInteraction();
-        edgeViewport.applyTextBoxFormatPreview(
-            DocumentViewport::TextBoxFormatChange::FontSize, 72.0);
+        edgeViewport.m_textBoxes->beginTextBoxFormatInteraction();
+        edgeViewport.m_textBoxes->applyTextBoxFormatPreview(
+            TextBoxController::TextBoxFormatChange::FontSize, 72.0);
         edgeViewport.finishTextBoxFormatInteraction(true);
         if (edgeBox->fontSize != 72.0
             || edgeBox->size.height() <= edgeStart.size.height()
             || edgeViewport.m_undoStack.size() != 1)
             return fail("edgeless formatting growth was capped");
         edgeViewport.undo();
-        if (!DocumentViewport::textBoxStatesEqual(
+        if (!TextBoxController::textBoxStatesEqual(
                 edgeBox->captureState(), edgeStart))
             return fail("edgeless formatting undo lost state");
 
@@ -2571,7 +3110,7 @@ public:
 
         auto backdropForPaper = [&](const QColor& paper) {
             doc->page(0)->backgroundColor = paper;
-            const QRectF rect = viewport.proposedTextBoxCreationRect(
+            const QRectF rect = viewport.m_objectTool->proposedTextBoxCreationRect(
                 QPointF(200.0, 200.0), QPointF(200.0, 200.0), 0);
             viewport.createTextBoxAtRect(0, rect, QPointF());
             Page* page = doc->page(0);
@@ -2579,7 +3118,7 @@ public:
                 ? dynamic_cast<TextBoxObject*>(page->objects.back().get())
                 : nullptr;
             const QColor backdrop = box ? box->backgroundColor : QColor();
-            viewport.cancelInlineTextEdit();
+            viewport.m_textBoxes->cancelInlineTextEdit();
             return backdrop;
         };
 
@@ -2666,15 +3205,15 @@ public:
         // snapshot rather than leave a live editor over a destroyed page.
         TextBoxObject* onSecondPage = addBox(1, QStringLiteral("Doomed"));
         viewport.startInlineTextEdit(onSecondPage, false);
-        if (!viewport.hasActiveInlineTextEdit())
+        if (!viewport.m_textBoxes->hasActiveInlineTextEdit())
             return fail("inline edit did not start");
-        viewport.handleInlineTextSourceChanged(
+        viewport.m_textBoxes->handleInlineTextSourceChanged(
             QStringLiteral("Doomed edit"));
         if (!viewport.deletePagesWithUndo({1}))
             return fail("page delete was rejected");
-        if (viewport.hasActiveInlineTextEdit()
-            || (viewport.m_inlineTextBoxEditor
-                && viewport.m_inlineTextBoxEditor->isVisible()))
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit()
+            || (viewport.m_textBoxes->m_inlineTextBoxEditor
+                && viewport.m_textBoxes->m_inlineTextBoxEditor->isVisible()))
             return fail("page delete left the inline editor alive");
         viewport.undo();
         TextBoxObject* restored = nullptr;
@@ -2690,14 +3229,14 @@ public:
         TextBoxObject* target = addBox(0, QStringLiteral("Forget me"));
         const QString targetId = target->id;
         viewport.selectObject(target, false);
-        viewport.m_hoveredObject = target;
+        viewport.m_objectTool->m_hoveredObject = target;
         viewport.startInlineTextEdit(target, false);
-        viewport.beginTextBoxFormatInteraction();
+        viewport.m_textBoxes->beginTextBoxFormatInteraction();
         viewport.forgetObject(targetId);
         if (viewport.hasSelectedObjects()
-            || viewport.m_hoveredObject
-            || viewport.hasActiveInlineTextEdit()
-            || viewport.m_textBoxFormatTransaction.active)
+            || viewport.m_objectTool->m_hoveredObject
+            || viewport.m_textBoxes->hasActiveInlineTextEdit()
+            || viewport.m_textBoxes->m_textBoxFormatTransaction.active)
             return fail("forgetObject left a reference behind");
         doc->page(0)->removeObject(targetId);
 
@@ -2719,14 +3258,14 @@ public:
                                  Qt::NoModifier);
         viewport.mousePressEvent(&rightPress);
         viewport.mouseReleaseEvent(&rightRelease);
-        if (!viewport.hasActiveInlineTextEdit()
-            || !viewport.m_inlineTextBoxEditor)
+        if (!viewport.m_textBoxes->hasActiveInlineTextEdit()
+            || !viewport.m_textBoxes->m_inlineTextBoxEditor)
             return fail("right-button create did not open the inline editor");
-        if (!viewport.m_contextMenuObjectId.isEmpty())
+        if (!viewport.m_objectTool->m_contextMenuObjectId.isEmpty())
             return fail("creating a box armed an object menu");
 
         QMarkdownTextEdit* createdEditor =
-            viewport.m_inlineTextBoxEditor->editor();
+            viewport.m_textBoxes->m_inlineTextBoxEditor->editor();
         QWidget* editorSurface = createdEditor->viewport();
         // Report the menu instead of popping it up, so the test can count the
         // ones that got through without leaving a stray window behind.
@@ -2769,21 +3308,21 @@ public:
         // padding ring lands on the canvas. It still belongs to the text being
         // edited: it must raise that editor's menu rather than stack a second
         // box on top of the first.
-        TextBoxObject* createdBox = viewport.resolveInlineTextBox();
+        TextBoxObject* createdBox = viewport.m_textBoxes->resolveInlineTextBox();
         if (!createdBox)
             return fail("the created box could not be resolved");
-        viewport.handleInlineTextSourceChanged(QStringLiteral("Typed"));
+        viewport.m_textBoxes->handleInlineTextSourceChanged(QStringLiteral("Typed"));
         const int whileEditing = textBoxCount();
         const QRectF editedBounds =
-            viewport.objectBoundsInViewport(createdBox);
+            viewport.m_objectTool->objectBoundsInViewport(createdBox);
         const QPointF onRing(editedBounds.left() + 2.0,
                              editedBounds.center().y());
         rightClickAt(onRing);
-        if (!viewport.hasActiveInlineTextEdit())
+        if (!viewport.m_textBoxes->hasActiveInlineTextEdit())
             return fail("right-click on the edited box ended the session");
         if (textBoxCount() != whileEditing)
             return fail("right-click on the edited box created another one");
-        if (!viewport.m_contextMenuTargetsInlineEditor)
+        if (!viewport.m_textBoxes->m_contextMenuTargetsInlineEditor)
             return fail("right-click on the edited box missed the editor");
 
         QContextMenuEvent ringMenu(
@@ -2799,21 +3338,21 @@ public:
         // A box that is not being edited has no text menu to offer, but a
         // right-click still must not stack a new box onto it.
         viewport.commitInlineTextEdit();
-        if (viewport.hasActiveInlineTextEdit())
+        if (viewport.m_textBoxes->hasActiveInlineTextEdit())
             return fail("commit left the inline editor open");
         const int committed = textBoxCount();
-        viewport.deselectAllObjects();
-        rightClickAt(viewport.objectBoundsInViewport(createdBox).center());
+        viewport.m_objectTool->deselectAllObjects();
+        rightClickAt(viewport.m_objectTool->objectBoundsInViewport(createdBox).center());
         if (textBoxCount() != committed)
             return fail("right-click on an existing box created another one");
-        if (viewport.m_selectedObjects.size() != 1)
+        if (viewport.m_objectTool->m_selectedObjects.size() != 1)
             return fail("right-click on an existing box did not select it");
         // The menu itself is modal, so assert the target the context menu
         // event would act on rather than popping it up.
-        if (viewport.m_contextMenuObjectId != createdBox->id)
+        if (viewport.m_objectTool->m_contextMenuObjectId != createdBox->id)
             return fail("right-click on an existing box armed no object menu");
-        viewport.cancelInlineTextEdit();
-        viewport.deselectAllObjects();
+        viewport.m_textBoxes->cancelInlineTextEdit();
+        viewport.m_objectTool->deselectAllObjects();
 
         // Browsing the font list previews every entry it passes over, so a
         // popup dismissed without an explicit choice has to roll the preview
@@ -2883,7 +3422,7 @@ public:
         LinkObject* link = linkPtr.get();
         page->addObject(std::move(linkPtr));
 
-        if (viewport.m_linkObjectBar)
+        if (viewport.m_links->m_linkObjectBar)
             return fail("link bar was built before anything selected it");
 
         // An annotation with all 3 slots empty has nothing worth opening, so it
@@ -2892,21 +3431,21 @@ public:
             return fail("slotless annotation produced a scroll-bar marker");
 
         viewport.selectObject(link, false);
-        if (!viewport.m_linkObjectBar
-            || viewport.m_linkObjectBar->isHidden()
-            || viewport.m_linkObjectBar->parentWidget() != &viewport)
+        if (!viewport.m_links->m_linkObjectBar
+            || viewport.m_links->m_linkObjectBar->isHidden()
+            || viewport.m_links->m_linkObjectBar->parentWidget() != &viewport)
             return fail("single selected LinkObject did not show owned bar");
 
         const QRect inset(8, 8, viewport.width() - 16, viewport.height() - 16);
-        if (!inset.contains(viewport.m_linkObjectBar->geometry()))
+        if (!inset.contains(viewport.m_links->m_linkObjectBar->geometry()))
             return fail("link bar was not clamped to viewport");
 
         auto* colorButton =
-            viewport.m_linkObjectBar->findChild<ColorPresetButton*>();
+            viewport.m_links->m_linkObjectBar->findChild<ColorPresetButton*>();
         const auto slotButtons =
-            viewport.m_linkObjectBar->findChildren<LinkSlotButton*>();
+            viewport.m_links->m_linkObjectBar->findChildren<LinkSlotButton*>();
         auto* descriptionEdit =
-            viewport.m_linkObjectBar->findChild<QLineEdit*>();
+            viewport.m_links->m_linkObjectBar->findChild<QLineEdit*>();
         if (!colorButton || !descriptionEdit
             || slotButtons.size() != LinkObject::SLOT_COUNT)
             return fail("link bar was missing its controls");
@@ -2924,27 +3463,28 @@ public:
         if (doc->pageLinkMarkers().size() != 1)
             return fail("annotation with a filled slot produced no marker");
 
-        const QRect initialGeometry = viewport.m_linkObjectBar->geometry();
+        const QRect initialGeometry = viewport.m_links->m_linkObjectBar->geometry();
         viewport.setZoomLevel(1.4);
-        if (viewport.m_linkObjectBar->geometry() == initialGeometry)
+        if (viewport.m_links->m_linkObjectBar->geometry() == initialGeometry)
             return fail("link bar did not track zoom");
 
-        viewport.captureObjectDragBackground();
-        if (viewport.m_linkObjectBar->isHidden()
-            || viewport.m_objectDragBackgroundSnapshot.isNull())
+        viewport.m_objectTool->captureObjectDragBackground();
+        if (viewport.m_links->m_linkObjectBar->isHidden()
+            || viewport.m_objectTool->m_objectDragBackgroundSnapshot.isNull()
+                == viewport.activeRenderer().supportsSnapshots())
             return fail("drag capture did not restore the live link bar");
-        viewport.m_objectDragBackgroundSnapshot = QPixmap();
-        viewport.m_dragObjectRenderedCache = QPixmap();
+        viewport.m_objectTool->m_objectDragBackgroundSnapshot = QPixmap();
+        viewport.m_objectTool->m_dragObjectRenderedCache = QPixmap();
 
         viewport.setZoomLevel(1.0);
         link->position = QPointF(0.0, 0.0);
         viewport.updateLinkObjectBarGeometry();
-        if (!inset.contains(viewport.m_linkObjectBar->geometry()))
+        if (!inset.contains(viewport.m_links->m_linkObjectBar->geometry()))
             return fail("top-left annotation overflowed the viewport");
         viewport.resize(420, 700);
         viewport.updateLinkObjectBarGeometry();
         if (!QRect(8, 8, viewport.width() - 16, viewport.height() - 16)
-                 .contains(viewport.m_linkObjectBar->geometry()))
+                 .contains(viewport.m_links->m_linkObjectBar->geometry()))
             return fail("narrow viewport did not clamp the link bar");
         viewport.resize(1100, 820);
         link->position = QPointF(180.0, 250.0);
@@ -2959,7 +3499,7 @@ public:
         QApplication::processEvents();
         viewport.updateLinkObjectBarGeometry();
         if (!viewport.pointerOverViewportWidget(
-                QRectF(viewport.m_linkObjectBar->geometry()).center()))
+                QRectF(viewport.m_links->m_linkObjectBar->geometry()).center()))
             return fail("link bar area was not excluded from canvas input");
         viewport.hide();
 
@@ -2968,21 +3508,21 @@ public:
         OcrTextObject* ocrRaw = ocr.get();
         page->addObject(std::move(ocr));
         viewport.selectObject(ocrRaw, false);
-        if (!viewport.m_linkObjectBar->isHidden())
+        if (!viewport.m_links->m_linkObjectBar->isHidden())
             return fail("OCR object incorrectly showed the link bar");
         viewport.selectObject(link, false);
         viewport.selectObject(ocrRaw, true);
-        if (!viewport.m_linkObjectBar->isHidden())
+        if (!viewport.m_links->m_linkObjectBar->isHidden())
             return fail("multi-selection incorrectly showed the link bar");
-        viewport.deselectAllObjects();
-        if (!viewport.m_linkObjectBar->isHidden())
+        viewport.m_objectTool->deselectAllObjects();
+        if (!viewport.m_links->m_linkObjectBar->isHidden())
             return fail("deselecting left the link bar visible");
 
         viewport.selectObject(link, false);
         QSignalSpy appearanceSpy(
             &viewport, &DocumentViewport::linkObjectAppearanceChanged);
-        viewport.setSelectedLinkDescription(QStringLiteral("edited"));
-        viewport.setSelectedLinkColor(QColor(200, 30, 40));
+        viewport.m_links->setSelectedLinkDescription(QStringLiteral("edited"));
+        viewport.m_links->setSelectedLinkColor(QColor(200, 30, 40));
         if (link->description != QStringLiteral("edited")
             || link->iconColor != QColor(200, 30, 40)
             || appearanceSpy.count() != 2)
@@ -2990,26 +3530,26 @@ public:
 
         // A multi-line highlight is a single record, so a single Ctrl+Z, and it
         // emits no ink at all.
-        viewport.deselectAllObjects();
+        viewport.m_objectTool->deselectAllObjects();
         viewport.m_undoStack.clear();
         viewport.m_redoStack.clear();
         viewport.setCurrentTool(ToolType::Highlighter);
-        viewport.m_autoHighlightStyle = DocumentViewport::HighlightStyle::Cover;
-        viewport.m_textSelection.clear();
-        viewport.m_textSelection.source =
-            DocumentViewport::TextSelection::Source::Ocr;
-        viewport.m_textSelection.pageIndex = 0;
-        viewport.m_textSelection.startBoxIndex = 0;
-        viewport.m_textSelection.endBoxIndex = 0;
-        viewport.m_textSelection.selectedText = QStringLiteral("three lines");
-        viewport.m_textSelection.highlightRects = {
+        viewport.m_highlighter->m_autoHighlightStyle = DocumentViewport::HighlightStyle::Cover;
+        viewport.m_highlighter->m_textSelection.clear();
+        viewport.m_highlighter->m_textSelection.source =
+            HighlighterController::TextSelection::Source::Ocr;
+        viewport.m_highlighter->m_textSelection.pageIndex = 0;
+        viewport.m_highlighter->m_textSelection.startBoxIndex = 0;
+        viewport.m_highlighter->m_textSelection.endBoxIndex = 0;
+        viewport.m_highlighter->m_textSelection.selectedText = QStringLiteral("three lines");
+        viewport.m_highlighter->m_textSelection.highlightRects = {
             QRectF(100.0, 400.0, 200.0, 14.0),
             QRectF(100.0, 420.0, 200.0, 14.0),
             QRectF(100.0, 440.0, 200.0, 14.0)
         };
         const int strokesBefore =
             page->activeLayer() ? page->activeLayer()->strokes().size() : -1;
-        LinkObject* annotation = viewport.commitHighlightAnnotation();
+        LinkObject* annotation = viewport.m_highlighter->commitHighlightAnnotation();
         if (!annotation)
             return fail("cover highlight did not commit an annotation");
         if (page->activeLayer()
@@ -3038,12 +3578,12 @@ public:
         if (viewport.m_document->maxObjectExtent() < 200)
             return fail("region growth did not widen the object extent");
 
-        if (viewport.m_selectedObjects.size() != 1
-            || viewport.m_selectedObjects.first()->type()
+        if (viewport.m_objectTool->m_selectedObjects.size() != 1
+            || viewport.m_objectTool->m_selectedObjects.first()->type()
                    != QLatin1String("link")
-            || viewport.m_selectedObjects.first() == link)
+            || viewport.m_objectTool->m_selectedObjects.first() == link)
             return fail("highlight commit did not select its own annotation");
-        if (viewport.m_linkObjectBar->isHidden())
+        if (viewport.m_links->m_linkObjectBar->isHidden())
             return fail("highlight commit did not surface the link bar");
 
         viewport.undo();
@@ -3077,17 +3617,17 @@ public:
         auto commitOcrHighlight = [](DocumentViewport& vp, int pageIndex,
                                      const QVector<QRectF>& rects,
                                      const QString& text) -> LinkObject* {
-            vp.m_textSelection.clear();
-            vp.m_textSelection.source =
-                DocumentViewport::TextSelection::Source::Ocr;
-            vp.m_textSelection.pageIndex = pageIndex;
-            vp.m_textSelection.startBoxIndex = 0;
-            vp.m_textSelection.startCharIndex = 0;
-            vp.m_textSelection.endBoxIndex = 0;
-            vp.m_textSelection.endCharIndex = text.size();
-            vp.m_textSelection.selectedText = text;
-            vp.m_textSelection.highlightRects = rects;
-            return vp.commitHighlightAnnotation();
+            vp.m_highlighter->m_textSelection.clear();
+            vp.m_highlighter->m_textSelection.source =
+                HighlighterController::TextSelection::Source::Ocr;
+            vp.m_highlighter->m_textSelection.pageIndex = pageIndex;
+            vp.m_highlighter->m_textSelection.startBoxIndex = 0;
+            vp.m_highlighter->m_textSelection.startCharIndex = 0;
+            vp.m_highlighter->m_textSelection.endBoxIndex = 0;
+            vp.m_highlighter->m_textSelection.endCharIndex = text.size();
+            vp.m_highlighter->m_textSelection.selectedText = text;
+            vp.m_highlighter->m_textSelection.highlightRects = rects;
+            return vp.m_highlighter->commitHighlightAnnotation();
         };
 
         // ===== Paged: the mark stays on its text =====
@@ -3097,7 +3637,7 @@ public:
             viewport.resize(1100, 820);
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Underline;
             Page* page = doc->page(0);
             if (!page)
@@ -3129,17 +3669,17 @@ public:
             // no-op for them, and rotating text rects is meaningless.
             viewport.setCurrentTool(ToolType::ObjectSelect);
             viewport.selectObject(edgeMark, false);
-            const QRectF bounds = viewport.objectBoundsInViewport(edgeMark);
+            const QRectF bounds = viewport.m_objectTool->objectBoundsInViewport(edgeMark);
             if (bounds.isEmpty())
                 return fail("selected annotation had no viewport bounds");
             for (const QPointF& corner : {bounds.topLeft(), bounds.topRight(),
                                           bounds.bottomLeft(),
                                           bounds.bottomRight()}) {
-                if (viewport.objectHandleAtPoint(corner)
+                if (viewport.m_objectTool->objectHandleAtPoint(corner)
                     != DocumentViewport::HandleHit::None)
                     return fail("annotation offered a resize handle");
             }
-            if (viewport.objectHandleAtPoint(
+            if (viewport.m_objectTool->objectHandleAtPoint(
                     QPointF(bounds.center().x(),
                             bounds.top() - DocumentViewport::ROTATE_HANDLE_OFFSET))
                 != DocumentViewport::HandleHit::None)
@@ -3157,7 +3697,7 @@ public:
             if (!twoLine)
                 return fail("two-line highlight did not commit");
             viewport.setCurrentTool(ToolType::ObjectSelect);
-            viewport.deselectAllObjects();
+            viewport.m_objectTool->deselectAllObjects();
 
             const QPointF pageOrigin = viewport.pagePosition(0);
             if (viewport.objectAtPoint(pageOrigin + QPointF(150.0, 206.0))
@@ -3178,12 +3718,12 @@ public:
             if (!doc->pageLinkMarkers().isEmpty())
                 return fail("auto-described highlights ticked the scroll bar");
             viewport.selectObject(edgeMark, false);
-            viewport.setSelectedLinkDescription(QStringLiteral("mine"));
+            viewport.m_links->setSelectedLinkDescription(QStringLiteral("mine"));
             if (!edgeMark->descriptionUserEdited)
                 return fail("typing a description did not record the edit");
             if (doc->pageLinkMarkers().size() != 1)
                 return fail("a user-written description produced no marker");
-            viewport.setSelectedLinkDescription(QString());
+            viewport.m_links->setSelectedLinkDescription(QString());
             if (edgeMark->descriptionUserEdited
                 || !doc->pageLinkMarkers().isEmpty())
                 return fail("clearing the description did not give up the marker");
@@ -3199,7 +3739,7 @@ public:
             viewport.resize(1100, 820);
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Cover;
 
             // Starts in tile (0,0) and runs well past its 1024pt right edge.
@@ -3387,19 +3927,19 @@ public:
         auto commitMark = [&](const QVector<QRectF>& rects,
                               const QString& text) -> LinkObject* {
             viewport.setCurrentTool(ToolType::Highlighter);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Underline;
-            viewport.m_textSelection.clear();
-            viewport.m_textSelection.source =
-                DocumentViewport::TextSelection::Source::Ocr;
-            viewport.m_textSelection.pageIndex = 0;
-            viewport.m_textSelection.startBoxIndex = 0;
-            viewport.m_textSelection.startCharIndex = 0;
-            viewport.m_textSelection.endBoxIndex = 0;
-            viewport.m_textSelection.endCharIndex = text.size();
-            viewport.m_textSelection.selectedText = text;
-            viewport.m_textSelection.highlightRects = rects;
-            return viewport.commitHighlightAnnotation();
+            viewport.m_highlighter->m_textSelection.clear();
+            viewport.m_highlighter->m_textSelection.source =
+                HighlighterController::TextSelection::Source::Ocr;
+            viewport.m_highlighter->m_textSelection.pageIndex = 0;
+            viewport.m_highlighter->m_textSelection.startBoxIndex = 0;
+            viewport.m_highlighter->m_textSelection.startCharIndex = 0;
+            viewport.m_highlighter->m_textSelection.endBoxIndex = 0;
+            viewport.m_highlighter->m_textSelection.endCharIndex = text.size();
+            viewport.m_highlighter->m_textSelection.selectedText = text;
+            viewport.m_highlighter->m_textSelection.highlightRects = rects;
+            return viewport.m_highlighter->commitHighlightAnnotation();
         };
 
         // Drag a selected object from the centre of the given page-space rect,
@@ -3431,9 +3971,9 @@ public:
                                  mark->position.y() + mark->size.height() / 2.0);
         const QPointF pressAt = viewport.documentToViewport(markCentre);
         viewport.handlePointerEvent(makeEvent(PointerEvent::Press, pressAt));
-        if (viewport.m_isDraggingObjects)
+        if (viewport.m_objectTool->m_isDraggingObjects)
             return fail("pressing an annotation started a drag");
-        if (!viewport.m_objectOriginalPositions.isEmpty())
+        if (!viewport.m_objectTool->m_objectOriginalPositions.isEmpty())
             return fail("a refused annotation was recorded as movable");
 
         viewport.handlePointerEvent(
@@ -3448,7 +3988,7 @@ public:
             return fail("a refused drag pushed an undo entry");
         // Refusing the drag must not cost the selection: delete, recolour,
         // copy-text and Adjust all still act on it.
-        if (!viewport.m_selectedObjects.contains(mark))
+        if (!viewport.m_objectTool->m_selectedObjects.contains(mark))
             return fail("the refused press dropped the selection");
 
         // ----- An empty-region link is an icon, and still drags -----
@@ -3473,10 +4013,10 @@ public:
         ImageObject* imageRaw = image.get();
         page->addObject(std::move(image));
 
-        viewport.deselectAllObjects();
+        viewport.m_objectTool->deselectAllObjects();
         viewport.selectObject(imageRaw, false);
         viewport.selectObject(mark, true);
-        if (viewport.m_selectedObjects.size() != 2)
+        if (viewport.m_objectTool->m_selectedObjects.size() != 2)
             return fail("the mixed selection did not take");
         viewport.m_undoStack.clear();
 
@@ -3495,25 +4035,25 @@ public:
         // ----- The refusal cursor -----
         // Still the mixed selection here, where a press on the annotation does
         // drag the image, so the gesture is not refused and must not say it is.
-        if (viewport.pointerOverUndraggableAnnotation(pressAt))
+        if (viewport.m_objectTool->pointerOverUndraggableAnnotation(pressAt))
             return fail("a mixed selection advertised a refusal it does not honour");
 
         // Selected annotations only. Refusing over an unselected one would lie:
         // pressing it to select it works perfectly well.
-        viewport.deselectAllObjects();
+        viewport.m_objectTool->deselectAllObjects();
         viewport.selectObject(mark, false);
-        if (!viewport.pointerOverUndraggableAnnotation(pressAt))
+        if (!viewport.m_objectTool->pointerOverUndraggableAnnotation(pressAt))
             return fail("a selected annotation advertised no refusal");
-        viewport.deselectAllObjects();
-        if (viewport.pointerOverUndraggableAnnotation(pressAt))
+        viewport.m_objectTool->deselectAllObjects();
+        if (viewport.m_objectTool->pointerOverUndraggableAnnotation(pressAt))
             return fail("an unselected annotation advertised a refusal");
         viewport.selectObject(mark, false);
         const QPointF bareCanvas =
             viewport.documentToViewport(QPointF(700.0, 700.0));
-        if (viewport.pointerOverUndraggableAnnotation(bareCanvas))
+        if (viewport.m_objectTool->pointerOverUndraggableAnnotation(bareCanvas))
             return fail("bare canvas advertised a refusal");
         viewport.setCurrentTool(ToolType::Highlighter);
-        if (viewport.pointerOverUndraggableAnnotation(pressAt))
+        if (viewport.m_objectTool->pointerOverUndraggableAnnotation(pressAt))
             return fail("the refusal leaked outside ObjectSelect");
 
         printf("PASSED\n");
@@ -3546,7 +4086,7 @@ public:
         // dependent on a real engine.
         auto seedOcrBlock = [](DocumentViewport& vp, const QString& text,
                                const QRectF& blockRect) {
-            DocumentViewport::OcrBlockRef ref;
+            HighlighterController::OcrBlockRef ref;
             ref.text = text;
             ref.blockRect = blockRect;
             const qreal charWidth = blockRect.width() / text.length();
@@ -3555,29 +4095,29 @@ public:
                                             blockRect.top(), charWidth,
                                             blockRect.height()));
             }
-            vp.m_ocrBlockCache.clear();
-            vp.m_ocrBlockCache.append(ref);
-            vp.m_lastOcrHitBlockIndex = -1;
+            vp.m_highlighter->m_ocrBlockCache.clear();
+            vp.m_highlighter->m_ocrBlockCache.append(ref);
+            vp.m_highlighter->m_lastOcrHitBlockIndex = -1;
             // Makes loadOcrBlocksForPage() a no-op so the synthetic cache stands.
-            vp.m_ocrBlockCachePageIndex = 0;
+            vp.m_highlighter->m_ocrBlockCachePageIndex = 0;
             if (vp.m_document && vp.m_document->isEdgeless())
-                vp.m_ocrBlockCacheTileVersion = vp.m_document->tileLoadVersion();
+                vp.m_highlighter->m_ocrBlockCacheTileVersion = vp.m_document->tileLoadVersion();
         };
 
         auto commitOcrHighlight = [](DocumentViewport& vp, int pageIndex,
                                      const QVector<QRectF>& rects,
                                      const QString& text) -> LinkObject* {
-            vp.m_textSelection.clear();
-            vp.m_textSelection.source =
-                DocumentViewport::TextSelection::Source::Ocr;
-            vp.m_textSelection.pageIndex = pageIndex;
-            vp.m_textSelection.startBoxIndex = 0;
-            vp.m_textSelection.startCharIndex = 0;
-            vp.m_textSelection.endBoxIndex = 0;
-            vp.m_textSelection.endCharIndex = text.size();
-            vp.m_textSelection.selectedText = text;
-            vp.m_textSelection.highlightRects = rects;
-            return vp.commitHighlightAnnotation();
+            vp.m_highlighter->m_textSelection.clear();
+            vp.m_highlighter->m_textSelection.source =
+                HighlighterController::TextSelection::Source::Ocr;
+            vp.m_highlighter->m_textSelection.pageIndex = pageIndex;
+            vp.m_highlighter->m_textSelection.startBoxIndex = 0;
+            vp.m_highlighter->m_textSelection.startCharIndex = 0;
+            vp.m_highlighter->m_textSelection.endBoxIndex = 0;
+            vp.m_highlighter->m_textSelection.endCharIndex = text.size();
+            vp.m_highlighter->m_textSelection.selectedText = text;
+            vp.m_highlighter->m_textSelection.highlightRects = rects;
+            return vp.m_highlighter->commitHighlightAnnotation();
         };
 
         // ===== Endpoints come from the rects: PDF word boxes =====
@@ -3603,11 +4143,11 @@ public:
                 }
                 return box;
             };
-            viewport.m_textBoxCache = {makeBox(QStringLiteral("Alpha"), 100.0),
+            viewport.m_highlighter->m_textBoxCache = {makeBox(QStringLiteral("Alpha"), 100.0),
                                        makeBox(QStringLiteral("Beta"), 150.0),
                                        makeBox(QStringLiteral("Gamma"), 190.0)};
-            viewport.m_textBoxCachePageIndex = 0;
-            viewport.m_lastHitBoxIndex = -1;
+            viewport.m_highlighter->m_textBoxCachePageIndex = 0;
+            viewport.m_highlighter->m_lastHitBoxIndex = -1;
 
             // A mark covering "Alpha Beta": PDF x 100..182, converted to the page
             // coordinates the region actually stores.
@@ -3626,10 +4166,10 @@ public:
             LinkObject* pdfMark = mark.get();
             page->addObject(std::move(mark));
 
-            DocumentViewport::TextSelection derived;
-            if (!viewport.deriveRegionEndpoints(pdfMark, derived))
+            HighlighterController::TextSelection derived;
+            if (!viewport.m_highlighter->deriveRegionEndpoints(pdfMark, derived))
                 return fail("PDF endpoint derivation failed outright");
-            if (derived.source != DocumentViewport::TextSelection::Source::Pdf)
+            if (derived.source != HighlighterController::TextSelection::Source::Pdf)
                 return fail("derived selection lost its PDF source");
             if (derived.startBoxIndex != 0 || derived.startCharIndex != 0)
                 return fail("PDF start endpoint did not land on the first word");
@@ -3640,14 +4180,14 @@ public:
             // emits one box per word.
             int boxIndex = 1;
             int charIndex = 1;
-            viewport.snapEndpointToWord(
-                DocumentViewport::TextSelection::Source::Pdf, boxIndex,
+            viewport.m_highlighter->snapEndpointToWord(
+                HighlighterController::TextSelection::Source::Pdf, boxIndex,
                 charIndex, false);
             if (charIndex != 3)
                 return fail("PDF end snap did not reach the end of the word");
             charIndex = 2;
-            viewport.snapEndpointToWord(
-                DocumentViewport::TextSelection::Source::Pdf, boxIndex,
+            viewport.m_highlighter->snapEndpointToWord(
+                HighlighterController::TextSelection::Source::Pdf, boxIndex,
                 charIndex, true);
             if (charIndex != 0)
                 return fail("PDF start snap did not reach the start of the word");
@@ -3677,10 +4217,10 @@ public:
             LinkObject* ocrMark = mark.get();
             page->addObject(std::move(mark));
 
-            DocumentViewport::TextSelection derived;
-            if (!viewport.deriveRegionEndpoints(ocrMark, derived))
+            HighlighterController::TextSelection derived;
+            if (!viewport.m_highlighter->deriveRegionEndpoints(ocrMark, derived))
                 return fail("OCR endpoint derivation failed outright");
-            if (derived.source != DocumentViewport::TextSelection::Source::Ocr)
+            if (derived.source != HighlighterController::TextSelection::Source::Ocr)
                 return fail("derived selection lost its OCR source");
             if (derived.startBoxIndex != 0 || derived.startCharIndex != 6)
                 return fail("OCR start endpoint missed the start of the word");
@@ -3688,20 +4228,20 @@ public:
                 return fail("OCR end endpoint missed the end of the word");
 
             // An OCR block is a paragraph, so snapping has to scan its text.
-            viewport.m_textSelection = derived;
-            viewport.m_textSelection.startCharIndex = 7;
-            viewport.m_textSelection.endCharIndex = 8;
-            viewport.snapSelectionToWords();
-            if (viewport.m_textSelection.startCharIndex != 6
-                || viewport.m_textSelection.endCharIndex != 10)
+            viewport.m_highlighter->m_textSelection = derived;
+            viewport.m_highlighter->m_textSelection.startCharIndex = 7;
+            viewport.m_highlighter->m_textSelection.endCharIndex = 8;
+            viewport.m_highlighter->snapSelectionToWords();
+            if (viewport.m_highlighter->m_textSelection.startCharIndex != 6
+                || viewport.m_highlighter->m_textSelection.endCharIndex != 10)
                 return fail("OCR snapping did not expand to the whole word");
 
             // A backwards range snaps outward the other way round.
-            viewport.m_textSelection.startCharIndex = 8;
-            viewport.m_textSelection.endCharIndex = 7;
-            viewport.snapSelectionToWords();
-            if (viewport.m_textSelection.startCharIndex != 10
-                || viewport.m_textSelection.endCharIndex != 6)
+            viewport.m_highlighter->m_textSelection.startCharIndex = 8;
+            viewport.m_highlighter->m_textSelection.endCharIndex = 7;
+            viewport.m_highlighter->snapSelectionToWords();
+            if (viewport.m_highlighter->m_textSelection.startCharIndex != 10
+                || viewport.m_highlighter->m_textSelection.endCharIndex != 6)
                 return fail("a backwards range snapped the wrong ends outward");
 
             viewport.setDocument(nullptr);
@@ -3719,14 +4259,14 @@ public:
 
             int boxIndex = 0;
             int charIndex = 2;
-            viewport.snapEndpointToWord(
-                DocumentViewport::TextSelection::Source::Ocr, boxIndex,
+            viewport.m_highlighter->snapEndpointToWord(
+                HighlighterController::TextSelection::Source::Ocr, boxIndex,
                 charIndex, true);
             if (charIndex != 2)
                 return fail("CJK start snap swallowed neighbouring glyphs");
             charIndex = 3;
-            viewport.snapEndpointToWord(
-                DocumentViewport::TextSelection::Source::Ocr, boxIndex,
+            viewport.m_highlighter->snapEndpointToWord(
+                HighlighterController::TextSelection::Source::Ocr, boxIndex,
                 charIndex, false);
             if (charIndex != 3)
                 return fail("CJK end snap swallowed neighbouring glyphs");
@@ -3742,7 +4282,7 @@ public:
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
             viewport.setHighlighterMode(DocumentViewport::HighlighterMode::Ocr);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Cover;
 
             const QString text = QStringLiteral("hello world here");
@@ -3765,16 +4305,16 @@ public:
                 return fail("could not enter Adjust on a selected highlight");
             if (!viewport.isAdjustingHighlight())
                 return fail("Adjust session did not report itself active");
-            if (!viewport.m_adjustSession.endpointsResolved)
+            if (!viewport.m_highlighter->m_adjustSession.endpointsResolved)
                 return fail("Adjust could not recover the covered range");
 
             // Three tweaks in a row, each written straight into the mark.
             auto retarget = [&](int startChar, int endChar) {
-                viewport.m_textSelection.startCharIndex = startChar;
-                viewport.m_textSelection.endCharIndex = endChar;
-                viewport.snapSelectionToWords();
-                viewport.updateSelectedTextAndRects();
-                return viewport.applyAdjustedRangeToRegion();
+                viewport.m_highlighter->m_textSelection.startCharIndex = startChar;
+                viewport.m_highlighter->m_textSelection.endCharIndex = endChar;
+                viewport.m_highlighter->snapSelectionToWords();
+                viewport.m_highlighter->updateSelectedTextAndRects();
+                return viewport.m_highlighter->applyAdjustedRangeToRegion();
             };
             if (!retarget(0, 10))
                 return fail("first Adjust tweak did not reach the region");
@@ -3847,7 +4387,7 @@ public:
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
             viewport.setHighlighterMode(DocumentViewport::HighlighterMode::Ocr);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Cover;
 
             const QString text = QStringLiteral("hello world here");
@@ -3872,8 +4412,8 @@ public:
 
             // The bar's toggle is the visible state of the session.
             viewport.refreshLinkObjectBar();
-            auto* adjustToggle = viewport.m_linkObjectBar
-                ? viewport.m_linkObjectBar->findChild<SubToolbarToggle*>(
+            auto* adjustToggle = viewport.m_links->m_linkObjectBar
+                ? viewport.m_links->m_linkObjectBar->findChild<SubToolbarToggle*>(
                       QStringLiteral("linkAdjustToggle"))
                 : nullptr;
             if (!adjustToggle)
@@ -3895,7 +4435,7 @@ public:
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
             viewport.setHighlighterMode(DocumentViewport::HighlighterMode::Ocr);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Cover;
             Page* page = doc->page(0);
             if (!page)
@@ -3908,7 +4448,7 @@ public:
                 QStringLiteral("world"));
             if (!mark)
                 return fail("tap-to-select highlight did not commit");
-            viewport.deselectAllObjects();
+            viewport.m_objectTool->deselectAllObjects();
 
             PointerEvent pe;
             pe.type = PointerEvent::Press;
@@ -3921,16 +4461,16 @@ public:
             // selectable from another, exactly like every other object.
             const int trueAffinity = mark->getLayerAffinity();
             mark->setLayerAffinity(trueAffinity + 1);
-            viewport.handlePointerPress_Highlighter(pe);
+            viewport.m_highlighter->press(pe);
             if (!viewport.selectedObjects().isEmpty())
                 return fail("a tap crossed the layer-affinity filter");
 
             mark->setLayerAffinity(trueAffinity);
-            viewport.handlePointerPress_Highlighter(pe);
+            viewport.m_highlighter->press(pe);
             if (viewport.selectedObjects().size() != 1
                 || viewport.selectedObjects().first() != mark)
                 return fail("a tap on a highlight did not select it");
-            if (viewport.m_textSelection.isSelecting)
+            if (viewport.m_highlighter->m_textSelection.isSelecting)
                 return fail("tap-to-select also started a text selection");
 
             viewport.setDocument(nullptr);
@@ -3945,7 +4485,7 @@ public:
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
             viewport.setHighlighterMode(DocumentViewport::HighlighterMode::Ocr);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Cover;
 
             // A block living in tile (1,0), addressed in document space as the
@@ -3964,8 +4504,8 @@ public:
                 return fail("edgeless mark was not rebased tile-local");
             seedOcrBlock(viewport, text, blockRect);
 
-            DocumentViewport::TextSelection derived;
-            if (!viewport.deriveRegionEndpoints(mark, derived))
+            HighlighterController::TextSelection derived;
+            if (!viewport.m_highlighter->deriveRegionEndpoints(mark, derived))
                 return fail("edgeless endpoint derivation failed");
             if (derived.startCharIndex != 6 || derived.endCharIndex != 10)
                 return fail("edgeless derivation ignored the tile origin");
@@ -3974,11 +4514,11 @@ public:
             // edgeless culling would clip a mark that now spans further.
             if (!viewport.beginHighlightAdjust())
                 return fail("could not enter Adjust in edgeless mode");
-            viewport.m_textSelection.startCharIndex = 0;
-            viewport.m_textSelection.endCharIndex = 15;
-            viewport.snapSelectionToWords();
-            viewport.updateSelectedTextAndRects();
-            if (!viewport.applyAdjustedRangeToRegion())
+            viewport.m_highlighter->m_textSelection.startCharIndex = 0;
+            viewport.m_highlighter->m_textSelection.endCharIndex = 15;
+            viewport.m_highlighter->snapSelectionToWords();
+            viewport.m_highlighter->updateSelectedTextAndRects();
+            if (!viewport.m_highlighter->applyAdjustedRangeToRegion())
                 return fail("the edgeless tweak did not reach the region");
             viewport.commitHighlightAdjust();
             if (doc->maxObjectExtent() < 160)
@@ -4003,7 +4543,7 @@ public:
         // split, so indices are arithmetic rather than engine-dependent.
         auto seedOcrBlock = [](DocumentViewport& vp, const QString& text,
                                const QRectF& blockRect) {
-            DocumentViewport::OcrBlockRef ref;
+            HighlighterController::OcrBlockRef ref;
             ref.text = text;
             ref.blockRect = blockRect;
             const qreal charWidth = blockRect.width() / text.length();
@@ -4012,34 +4552,34 @@ public:
                                             blockRect.top(), charWidth,
                                             blockRect.height()));
             }
-            vp.m_ocrBlockCache.clear();
-            vp.m_ocrBlockCache.append(ref);
-            vp.m_lastOcrHitBlockIndex = -1;
-            vp.m_ocrBlockCachePageIndex = 0;
+            vp.m_highlighter->m_ocrBlockCache.clear();
+            vp.m_highlighter->m_ocrBlockCache.append(ref);
+            vp.m_highlighter->m_lastOcrHitBlockIndex = -1;
+            vp.m_highlighter->m_ocrBlockCachePageIndex = 0;
             if (vp.m_document && vp.m_document->isEdgeless())
-                vp.m_ocrBlockCacheTileVersion = vp.m_document->tileLoadVersion();
+                vp.m_highlighter->m_ocrBlockCacheTileVersion = vp.m_document->tileLoadVersion();
         };
 
         auto seedSelection = [](DocumentViewport& vp, int pageIndex,
                                 const QVector<QRectF>& rects,
                                 const QString& text) {
-            vp.m_textSelection.clear();
-            vp.m_textSelection.source =
-                DocumentViewport::TextSelection::Source::Ocr;
-            vp.m_textSelection.pageIndex = pageIndex;
-            vp.m_textSelection.startBoxIndex = 0;
-            vp.m_textSelection.startCharIndex = 0;
-            vp.m_textSelection.endBoxIndex = 0;
-            vp.m_textSelection.endCharIndex = text.size();
-            vp.m_textSelection.selectedText = text;
-            vp.m_textSelection.highlightRects = rects;
+            vp.m_highlighter->m_textSelection.clear();
+            vp.m_highlighter->m_textSelection.source =
+                HighlighterController::TextSelection::Source::Ocr;
+            vp.m_highlighter->m_textSelection.pageIndex = pageIndex;
+            vp.m_highlighter->m_textSelection.startBoxIndex = 0;
+            vp.m_highlighter->m_textSelection.startCharIndex = 0;
+            vp.m_highlighter->m_textSelection.endBoxIndex = 0;
+            vp.m_highlighter->m_textSelection.endCharIndex = text.size();
+            vp.m_highlighter->m_textSelection.selectedText = text;
+            vp.m_highlighter->m_textSelection.highlightRects = rects;
         };
 
         auto commitOcrHighlight = [&](DocumentViewport& vp, int pageIndex,
                                       const QVector<QRectF>& rects,
                                       const QString& text) -> LinkObject* {
             seedSelection(vp, pageIndex, rects, text);
-            return vp.commitHighlightAnnotation();
+            return vp.m_highlighter->commitHighlightAnnotation();
         };
 
         const QString text = QStringLiteral("hello world here");
@@ -4054,7 +4594,7 @@ public:
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
             viewport.setHighlighterMode(DocumentViewport::HighlighterMode::Ocr);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Cover;
 
             seedOcrBlock(viewport, text, blockRect);
@@ -4070,7 +4610,7 @@ public:
             const int stackAfterCommit = viewport.m_undoStack.size();
 
             // The bar hands over an opaque colour; the mark is stored at 50%.
-            viewport.setSelectedLinkRegionColor(QColor(0, 200, 0));
+            viewport.m_links->setSelectedLinkRegionColor(QColor(0, 200, 0));
 
             if (mark->region.color.alpha() != HighlightRegion::DEFAULT_OPACITY)
                 return fail("a recolour did not store the default opacity");
@@ -4087,7 +4627,7 @@ public:
                 return fail("a recolour pushed the wrong undo type");
 
             // Re-picking the same colour is not a change.
-            viewport.setSelectedLinkRegionColor(QColor(0, 200, 0));
+            viewport.m_links->setSelectedLinkRegionColor(QColor(0, 200, 0));
             if (viewport.m_undoStack.size() != stackAfterCommit + 1)
                 return fail("re-picking the same colour pushed an entry");
 
@@ -4111,14 +4651,14 @@ public:
             // ===== Style, driven through the bar's dropdown =====
             viewport.selectObject(mark, false);
             viewport.refreshLinkObjectBar();
-            auto* styleButton = viewport.m_linkObjectBar
-                ? viewport.m_linkObjectBar->findChild<QToolButton*>(
+            auto* styleButton = viewport.m_links->m_linkObjectBar
+                ? viewport.m_links->m_linkObjectBar->findChild<QToolButton*>(
                       QStringLiteral("linkRegionStyle"))
                 : nullptr;
             if (!styleButton)
                 return fail("the bar has no highlight style dropdown");
             if (!styleButton->isVisible() && !styleButton->isVisibleTo(
-                    viewport.m_linkObjectBar))
+                    viewport.m_links->m_linkObjectBar))
                 return fail("the style dropdown is hidden for a highlight");
             if (!styleButton->menu()
                 || styleButton->menu()->actions().size() != 3)
@@ -4159,24 +4699,24 @@ public:
             viewport.selectObject(icon, false);
             viewport.refreshLinkObjectBar();
 
-            auto* styleButton = viewport.m_linkObjectBar
-                ? viewport.m_linkObjectBar->findChild<QToolButton*>(
+            auto* styleButton = viewport.m_links->m_linkObjectBar
+                ? viewport.m_links->m_linkObjectBar->findChild<QToolButton*>(
                       QStringLiteral("linkRegionStyle"))
                 : nullptr;
             if (!styleButton)
                 return fail("the bar lost its style dropdown");
-            if (styleButton->isVisibleTo(viewport.m_linkObjectBar))
+            if (styleButton->isVisibleTo(viewport.m_links->m_linkObjectBar))
                 return fail("the style dropdown showed for an icon-only link");
 
             const int stackBefore = viewport.m_undoStack.size();
-            viewport.setSelectedLinkColor(QColor(10, 20, 30));
+            viewport.m_links->setSelectedLinkColor(QColor(10, 20, 30));
             if (icon->iconColor != QColor(10, 20, 30))
                 return fail("an icon-only link did not take the new tint");
             if (viewport.m_undoStack.size() != stackBefore)
                 return fail("a badge-tint edit became undoable");
 
             // The region path must refuse an annotation with no mark.
-            viewport.setSelectedLinkRegionColor(QColor(0, 200, 0));
+            viewport.m_links->setSelectedLinkRegionColor(QColor(0, 200, 0));
             if (icon->region.color.isValid())
                 return fail("an icon-only link accepted a mark colour");
             if (viewport.m_undoStack.size() != stackBefore)
@@ -4193,7 +4733,7 @@ public:
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
             viewport.setHighlighterMode(DocumentViewport::HighlighterMode::Ocr);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Cover;
 
             seedOcrBlock(viewport, text, blockRect);
@@ -4210,17 +4750,17 @@ public:
             if (!viewport.beginHighlightAdjust())
                 return fail("could not enter Adjust for the fold-in case");
 
-            viewport.setSelectedLinkRegionColor(QColor(0, 0, 255));
+            viewport.m_links->setSelectedLinkRegionColor(QColor(0, 0, 255));
             if (mark->region.color.blue() != 255)
                 return fail("a mid-session recolour did not reach the mark");
             if (viewport.m_undoStack.size() != stackAfterCommit)
                 return fail("a mid-session recolour pushed its own entry");
 
-            viewport.m_textSelection.startCharIndex = 0;
-            viewport.m_textSelection.endCharIndex = 10;
-            viewport.snapSelectionToWords();
-            viewport.updateSelectedTextAndRects();
-            if (!viewport.applyAdjustedRangeToRegion())
+            viewport.m_highlighter->m_textSelection.startCharIndex = 0;
+            viewport.m_highlighter->m_textSelection.endCharIndex = 10;
+            viewport.m_highlighter->snapSelectionToWords();
+            viewport.m_highlighter->updateSelectedTextAndRects();
+            if (!viewport.m_highlighter->applyAdjustedRangeToRegion())
                 return fail("the fold-in tweak did not reach the region");
 
             viewport.commitHighlightAdjust();
@@ -4242,7 +4782,7 @@ public:
 
             if (!viewport.beginHighlightAdjust())
                 return fail("could not enter Adjust for the Esc case");
-            viewport.setSelectedLinkRegionColor(QColor(255, 0, 0));
+            viewport.m_links->setSelectedLinkRegionColor(QColor(255, 0, 0));
             if (mark->region.color == beforeEsc)
                 return fail("the Esc-case recolour changed nothing to revert");
             if (!viewport.handleEscapeKey())
@@ -4263,7 +4803,7 @@ public:
             viewport.setDocument(doc.get());
             viewport.setCurrentTool(ToolType::Highlighter);
             viewport.setHighlighterMode(DocumentViewport::HighlighterMode::Ocr);
-            viewport.m_autoHighlightStyle =
+            viewport.m_highlighter->m_autoHighlightStyle =
                 DocumentViewport::HighlightStyle::Cover;
             Page* page = doc->page(0);
             if (!page)
@@ -4287,20 +4827,20 @@ public:
             seedOcrBlock(viewport, text, blockRect);
             viewport.setHighlightOnRelease(false);
             seedSelection(viewport, 0, markRects, QStringLiteral("world"));
-            viewport.m_textSelection.isSelecting = true;
-            viewport.handlePointerRelease_Highlighter(pe);
+            viewport.m_highlighter->m_textSelection.isSelecting = true;
+            viewport.m_highlighter->release(pe);
 
             if (countLinks(page) != 0)
                 return fail("select-only mode still created an annotation");
-            if (!viewport.m_textSelection.isValid()
-                || viewport.m_textSelection.selectedText.isEmpty())
+            if (!viewport.m_highlighter->m_textSelection.isValid()
+                || viewport.m_highlighter->m_textSelection.selectedText.isEmpty())
                 return fail("select-only mode discarded the text to copy");
 
             seedOcrBlock(viewport, text, blockRect);
             viewport.setHighlightOnRelease(true);
             seedSelection(viewport, 0, markRects, QStringLiteral("world"));
-            viewport.m_textSelection.isSelecting = true;
-            viewport.handlePointerRelease_Highlighter(pe);
+            viewport.m_highlighter->m_textSelection.isSelecting = true;
+            viewport.m_highlighter->release(pe);
 
             if (countLinks(page) != 1)
                 return fail("highlight mode did not commit exactly one mark");
@@ -4358,13 +4898,13 @@ public:
         if (viewport.isPairingPositionLink())
             return fail("a pairing was armed before anything started one");
 
-        viewport.beginPositionLinkPairing(origin, 0);
+        viewport.m_links->beginPositionLinkPairing(origin, 0);
         if (!viewport.isPairingPositionLink())
             return fail("arming the origin did not take");
         int armedSlot = -1;
-        if (!viewport.isPairingOrigin(origin, &armedSlot) || armedSlot != 0)
+        if (!viewport.m_links->isPairingOrigin(origin, &armedSlot) || armedSlot != 0)
             return fail("armed slot was not reported back");
-        if (viewport.isPairingOrigin(target))
+        if (viewport.m_links->isPairingOrigin(target))
             return fail("the target was mistaken for the origin");
         if (viewport.pairingOriginDescription() != QStringLiteral("chapter one"))
             return fail("origin description was not captured for the menu");
@@ -4378,7 +4918,7 @@ public:
         // invisible. It is still Empty on disk, so the bar applies the state.
         viewport.selectObject(origin, false);
         const auto slotButtons =
-            viewport.m_linkObjectBar->findChildren<LinkSlotButton*>();
+            viewport.m_links->m_linkObjectBar->findChildren<LinkSlotButton*>();
         if (slotButtons.size() != LinkObject::SLOT_COUNT)
             return fail("link bar was missing its slot buttons");
         if (slotButtons[0]->state() != LinkSlotState::PendingOrigin)
@@ -4387,7 +4927,7 @@ public:
             return fail("pending state leaked onto another slot");
 
         // Linking an object to itself would navigate nowhere.
-        viewport.completePositionLinkPairing(origin, 1);
+        viewport.m_links->completePositionLinkPairing(origin, 1);
         if (!origin->linkSlots[1].isEmpty() || !viewport.isPairingPositionLink())
             return fail("a self-link was allowed");
 
@@ -4399,7 +4939,7 @@ public:
         viewport.selectObject(target, false);
         if (viewport.currentPageIndex() == 0)
             return fail("pairing test never left the origin's page");
-        viewport.completePositionLinkPairing(target, 2);
+        viewport.m_links->completePositionLinkPairing(target, 2);
 
         if (viewport.isPairingPositionLink())
             return fail("pairing stayed armed after finishing");
@@ -4441,19 +4981,19 @@ public:
         // directions. Probing the resolver directly keeps the pair intact for
         // the teardown below.
         int probeSlot = -1;
-        if (!viewport.resolvePositionLinkPartner(origin, 0, &probeSlot,
+        if (!viewport.m_links->resolvePositionLinkPartner(origin, 0, &probeSlot,
                                                 nullptr, nullptr)
             || probeSlot != 2)
             return fail("a genuine pairing was not recognised as one");
 
         target->linkSlots[2].targetSlotIndex = 1;  // names the wrong slot now
-        if (viewport.resolvePositionLinkPartner(origin, 0, nullptr, nullptr,
+        if (viewport.m_links->resolvePositionLinkPartner(origin, 0, nullptr, nullptr,
                                                nullptr))
             return fail("a back-reference to the wrong slot counted as a pair");
         target->linkSlots[2].targetSlotIndex = 0;
 
         target->linkSlots[2].targetObjectId = QStringLiteral("somebody-else");
-        if (viewport.resolvePositionLinkPartner(origin, 0, nullptr, nullptr,
+        if (viewport.m_links->resolvePositionLinkPartner(origin, 0, nullptr, nullptr,
                                                nullptr))
             return fail("a back-reference to another object counted as a pair");
         target->linkSlots[2].targetObjectId = origin->id;
@@ -4462,7 +5002,7 @@ public:
         // page, which is exactly why leaving it behind would strand a slot the
         // user cannot see and would not remember.
         viewport.selectObject(origin, false);
-        viewport.clearLinkSlot(0);
+        viewport.m_links->clearLinkSlot(0);
         if (!origin->linkSlots[0].isEmpty())
             return fail("clearing a paired slot left the near end filled");
         if (!target->linkSlots[2].isEmpty())
@@ -4473,13 +5013,13 @@ public:
         target->linkSlots[1].type = LinkSlot::Type::Position;
         target->linkSlots[1].targetPageUuid = pageA->uuid;
         target->linkSlots[1].targetPosition = QPointF(10.0, 20.0);
-        if (viewport.resolvePositionLinkPartner(target, 1, nullptr, nullptr,
+        if (viewport.m_links->resolvePositionLinkPartner(target, 1, nullptr, nullptr,
                                                nullptr))
             return fail("a coordinate-only link claimed a partner");
         target->linkSlots[1].clear();
 
         // Cancelling puts everything back with nothing written.
-        viewport.beginPositionLinkPairing(origin, 1);
+        viewport.m_links->beginPositionLinkPairing(origin, 1);
         if (!viewport.isPairingPositionLink())
             return fail("could not arm a second link");
         viewport.cancelPositionLinkPairing();
@@ -4488,7 +5028,7 @@ public:
 
         // Esc is the keyboard route to the same place, and it outranks
         // deselection so the more specific state goes first.
-        viewport.beginPositionLinkPairing(origin, 1);
+        viewport.m_links->beginPositionLinkPairing(origin, 1);
         if (!viewport.handleEscapeKey())
             return fail("Esc did not consume the armed pairing");
         if (viewport.isPairingPositionLink())
@@ -4496,9 +5036,9 @@ public:
 
         // Deleting the armed origin leaves no other end to write, so the
         // pairing must not outlive it.
-        viewport.beginPositionLinkPairing(origin, 1);
+        viewport.m_links->beginPositionLinkPairing(origin, 1);
         viewport.selectObject(origin, false);
-        viewport.deleteSelectedObjects();
+        viewport.m_objectTool->deleteSelectedObjects();
         if (viewport.isPairingPositionLink())
             return fail("pairing survived deletion of its origin");
 
@@ -4552,7 +5092,7 @@ public:
 
         for (ToolType tool : {ToolType::ObjectSelect, ToolType::Highlighter}) {
             viewport.setCurrentTool(tool);
-            viewport.clearObjectSelection();
+            viewport.m_objectTool->clearObjectSelection();
             viewport.selectObject(mark, false);
 
             clipboard->setText(objectsBefore);
@@ -4563,17 +5103,17 @@ public:
 
         // A bare text selection is the other half of the merged Copy button.
         viewport.setCurrentTool(ToolType::Highlighter);
-        viewport.clearObjectSelection();
-        viewport.m_textSelection.clear();
-        viewport.m_textSelection.source =
-            DocumentViewport::TextSelection::Source::Ocr;
-        viewport.m_textSelection.pageIndex = 0;
-        viewport.m_textSelection.startBoxIndex = 0;
-        viewport.m_textSelection.startCharIndex = 0;
-        viewport.m_textSelection.endBoxIndex = 0;
-        viewport.m_textSelection.endCharIndex = 11;
-        viewport.m_textSelection.selectedText = QStringLiteral("loose words");
-        viewport.m_textSelection.highlightRects = {QRectF(60.0, 300.0, 100.0, 14.0)};
+        viewport.m_objectTool->clearObjectSelection();
+        viewport.m_highlighter->m_textSelection.clear();
+        viewport.m_highlighter->m_textSelection.source =
+            HighlighterController::TextSelection::Source::Ocr;
+        viewport.m_highlighter->m_textSelection.pageIndex = 0;
+        viewport.m_highlighter->m_textSelection.startBoxIndex = 0;
+        viewport.m_highlighter->m_textSelection.startCharIndex = 0;
+        viewport.m_highlighter->m_textSelection.endBoxIndex = 0;
+        viewport.m_highlighter->m_textSelection.endCharIndex = 11;
+        viewport.m_highlighter->m_textSelection.selectedText = QStringLiteral("loose words");
+        viewport.m_highlighter->m_textSelection.highlightRects = {QRectF(60.0, 300.0, 100.0, 14.0)};
         clipboard->setText(objectsBefore);
         viewport.handleCopyAction();
         if (clipboard->text() != QStringLiteral("loose words"))
@@ -4597,27 +5137,27 @@ public:
         page->addObject(std::move(imagePtr));
 
         viewport.setCurrentTool(ToolType::ObjectSelect);
-        viewport.clearObjectSelection();
+        viewport.m_objectTool->clearObjectSelection();
         viewport.selectObject(mark, false);
         viewport.selectObject(image, true);
-        viewport.copySelectedObjects();
-        if (DocumentViewport::s_objectClipboard.size() != 1)
+        viewport.m_objectTool->copySelectedObjects();
+        if (ObjectSelectController::s_objectClipboard.size() != 1)
             return fail("a link plus an image did not copy exactly one object");
-        if (DocumentViewport::s_objectClipboard.first()
+        if (ObjectSelectController::s_objectClipboard.first()
                 .value(QStringLiteral("type")).toString()
             != QStringLiteral("image"))
             return fail("the object copied alongside a link was not the image");
 
         // A selection with nothing copyable must leave the clipboard alone:
         // whatever is on it is still the last thing the user actually copied.
-        viewport.clearObjectSelection();
+        viewport.m_objectTool->clearObjectSelection();
         viewport.selectObject(mark, false);
         viewport.selectObject(secondMark, true);
-        viewport.copySelectedObjects();
+        viewport.m_objectTool->copySelectedObjects();
         if (!viewport.hasObjectsInClipboard())
             return fail("a links-only copy emptied the object clipboard");
-        if (DocumentViewport::s_objectClipboard.size() != 1
-            || DocumentViewport::s_objectClipboard.first()
+        if (ObjectSelectController::s_objectClipboard.size() != 1
+            || ObjectSelectController::s_objectClipboard.first()
                    .value(QStringLiteral("type")).toString()
                != QStringLiteral("image"))
             return fail("a links-only copy replaced the previous clipboard");
@@ -4625,7 +5165,7 @@ public:
         // Delete used to be a no-op under the Highlighter, which left the only
         // route to removing a tapped annotation in the other tool.
         viewport.setCurrentTool(ToolType::Highlighter);
-        viewport.clearObjectSelection();
+        viewport.m_objectTool->clearObjectSelection();
         viewport.selectObject(mark, false);
         // Taken before the delete: removeObject destroys the object, so mark is
         // a dangling pointer by the time the lookup below runs.
@@ -4734,7 +5274,7 @@ public:
         }
 
         // ===== A non-link selection keeps the object menu =====
-        viewport.clearObjectSelection();
+        viewport.m_objectTool->clearObjectSelection();
         viewport.selectObject(image, false);
         {
             QMenu menu;
@@ -4748,7 +5288,7 @@ public:
         }
 
         // ===== Nothing to copy reads as a greyed entry, not a dead one =====
-        viewport.clearObjectSelection();
+        viewport.m_objectTool->clearObjectSelection();
         const QString describedAgain = mark->description;
         mark->description.clear();
         viewport.selectObject(mark, false);
@@ -4765,7 +5305,7 @@ public:
 
         // ===== The Highlighter resolves its own target =====
         viewport.setCurrentTool(ToolType::Highlighter);
-        viewport.deselectAllObjects();
+        viewport.m_objectTool->deselectAllObjects();
 
         const QPointF pageOrigin = viewport.pagePosition(0);
         const QPoint onMark =
@@ -4773,29 +5313,29 @@ public:
         const QPoint offMark =
             viewport.documentToViewport(pageOrigin + QPointF(60.0, 600.0)).toPoint();
 
-        if (viewport.prepareAnnotationContextMenu(onMark) != mark)
+        if (viewport.m_highlighter->prepareAnnotationContextMenu(onMark) != mark)
             return fail("a right-click on the mark found no annotation");
-        if (viewport.m_selectedObjects.size() != 1
-            || viewport.m_selectedObjects.first() != mark)
+        if (viewport.m_objectTool->m_selectedObjects.size() != 1
+            || viewport.m_objectTool->m_selectedObjects.first() != mark)
             return fail("the right-click did not select the annotation");
 
-        if (viewport.prepareAnnotationContextMenu(offMark))
+        if (viewport.m_highlighter->prepareAnnotationContextMenu(offMark))
             return fail("a right-click on bare page found an annotation");
-        if (viewport.m_selectedObjects.size() != 1)
+        if (viewport.m_objectTool->m_selectedObjects.size() != 1)
             return fail("a miss disturbed the existing selection");
 
         // ===== A text selection gets its own one-entry menu =====
-        viewport.deselectAllObjects();
-        viewport.m_textSelection.clear();
-        viewport.m_textSelection.source =
-            DocumentViewport::TextSelection::Source::Ocr;
-        viewport.m_textSelection.pageIndex = 0;
-        viewport.m_textSelection.startBoxIndex = 0;
-        viewport.m_textSelection.startCharIndex = 0;
-        viewport.m_textSelection.endBoxIndex = 0;
-        viewport.m_textSelection.endCharIndex = 11;
-        viewport.m_textSelection.selectedText = QStringLiteral("loose words");
-        viewport.m_textSelection.highlightRects = {QRectF(60.0, 300.0, 100.0, 14.0)};
+        viewport.m_objectTool->deselectAllObjects();
+        viewport.m_highlighter->m_textSelection.clear();
+        viewport.m_highlighter->m_textSelection.source =
+            HighlighterController::TextSelection::Source::Ocr;
+        viewport.m_highlighter->m_textSelection.pageIndex = 0;
+        viewport.m_highlighter->m_textSelection.startBoxIndex = 0;
+        viewport.m_highlighter->m_textSelection.startCharIndex = 0;
+        viewport.m_highlighter->m_textSelection.endBoxIndex = 0;
+        viewport.m_highlighter->m_textSelection.endCharIndex = 11;
+        viewport.m_highlighter->m_textSelection.selectedText = QStringLiteral("loose words");
+        viewport.m_highlighter->m_textSelection.highlightRects = {QRectF(60.0, 300.0, 100.0, 14.0)};
         {
             QMenu menu;
             viewport.populateTextSelectionContextMenu(menu);
@@ -4809,16 +5349,16 @@ public:
 
         // A bare tap on text leaves a zero-length selection that isValid()
         // accepts, and Copy must not be offered for it.
-        viewport.m_textSelection.selectedText.clear();
-        if (viewport.m_textSelection.isValid()
-            && !viewport.m_textSelection.selectedText.isEmpty())
+        viewport.m_highlighter->m_textSelection.selectedText.clear();
+        if (viewport.m_highlighter->m_textSelection.isValid()
+            && !viewport.m_highlighter->m_textSelection.selectedText.isEmpty())
             return fail("a zero-length selection still looked copyable");
 
         // Selecting an annotation drops the text selection, and the shared
         // helper is what both the tap and the right-click rely on for that.
-        viewport.m_textSelection.selectedText = QStringLiteral("loose words");
-        viewport.selectAnnotation(mark);
-        if (viewport.m_textSelection.isValid())
+        viewport.m_highlighter->m_textSelection.selectedText = QStringLiteral("loose words");
+        viewport.m_highlighter->selectAnnotation(mark);
+        if (viewport.m_highlighter->m_textSelection.isValid())
             return fail("selecting an annotation kept the text selection");
 
         printf("PASSED\n");
@@ -4965,8 +5505,8 @@ public:
             || viewport.m_undoStack.top().type
                 != UndoAction::OcrConvertToTextBox)
             return fail("conversion did not push one atomic undo action");
-        if (viewport.m_selectedObjects.size() != 1
-            || viewport.m_selectedObjects.first() != converted)
+        if (viewport.m_objectTool->m_selectedObjects.size() != 1
+            || viewport.m_objectTool->m_selectedObjects.first() != converted)
             return fail("conversion did not select the new text box");
 
         {
@@ -5018,7 +5558,7 @@ public:
             || !page->suppressedStrokeIds.contains(QStringLiteral("s2")))
             return fail("redo left stale OCR state behind");
         page->removeObject(textBoxId);
-        viewport.m_selectedObjects.clear();
+        viewport.m_objectTool->m_selectedObjects.clear();
         viewport.m_undoStack.clear();
         viewport.m_redoStack.clear();
 
@@ -5080,14 +5620,14 @@ public:
         page->addObject(std::move(editObject));
         if (!viewport.convertOcrTextToTextBox(editable, true))
             return fail("conversion with editing was rejected");
-        TextBoxObject* editedBox = viewport.resolveInlineTextBox();
-        if (!viewport.hasActiveInlineTextEdit() || !editedBox
+        TextBoxObject* editedBox = viewport.m_textBoxes->resolveInlineTextBox();
+        if (!viewport.m_textBoxes->hasActiveInlineTextEdit() || !editedBox
             || editedBox->text != QStringLiteral("Editable"))
             return fail("conversion did not start inline editing");
-        if (!viewport.m_textBoxFormatBar
-            || viewport.m_textBoxFormatBar->isHidden())
+        if (!viewport.m_textBoxes->m_textBoxFormatBar
+            || viewport.m_textBoxes->m_textBoxFormatBar->isHidden())
             return fail("converted box did not get the format bar");
-        viewport.cancelInlineTextEdit();
+        viewport.m_textBoxes->cancelInlineTextEdit();
 
         // Edgeless conversion keeps the object on its owning tile.
         auto edgeless = Document::createNew(
@@ -5218,7 +5758,7 @@ public:
         // ----- Placement, two column with an even count -----
         // Page index 3 is the right half of a full row, so the row spans both.
         doc->addPage();
-        viewport.notifyDocumentStructureChanged();
+        viewport.notifyDocumentStructureChanged(3);  // appended: relayout one row
         const QRectF spread = viewport.pageRect(2).united(viewport.pageRect(3));
         if (viewport.m_addPageButton->geometry() != expectedGeometry(spread))
             return fail("a full last row did not centre the button on the spread");
@@ -5250,13 +5790,13 @@ public:
         // then swallow the pen release that would complete the click. Checked
         // between the press and the release, because the leaked release would
         // balance the leaked press and hide the problem.
-        if (viewport.m_pointerActive || viewport.m_offPagePanArmed)
+        if (viewport.m_input.m_pointerActive || viewport.m_input.m_offPagePanArmed)
             return fail("a press on the button started a canvas gesture");
 
         QApplication::sendEvent(button, &release);
         if (requested.count() != 1)
             return fail("clicking the button did not request a page");
-        if (viewport.m_pointerActive || viewport.m_offPagePanArmed)
+        if (viewport.m_input.m_pointerActive || viewport.m_input.m_offPagePanArmed)
             return fail("a release on the button started a canvas gesture");
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -5269,30 +5809,30 @@ public:
                                 0.0, 0, 0, 0.0, 0.0, 0, Qt::NoModifier,
                                 Qt::LeftButton, Qt::NoButton);
         QApplication::sendEvent(button, &penPress);
-        if (viewport.m_pointerActive || viewport.m_offPagePanArmed)
+        if (viewport.m_input.m_pointerActive || viewport.m_input.m_offPagePanArmed)
             return fail("a stylus press on the button started a canvas gesture");
         QApplication::sendEvent(button, &penRelease);
         if (requested.count() != 2)
             return fail("a stylus press on the button did not request a page");
 
         // ----- A stale armed pan cannot deafen the stylus -----
-        // An unbalanced mouse press leaves this state behind, and tabletEvent's
+        // An unbalanced mouse press leaves this state behind, and the router's
         // mouse-gesture guard would otherwise swallow every pen event from here
         // on, until an unrelated focus change happened to clear it.
         viewport.setLayoutMode(LayoutMode::SingleColumn);
         viewport.setPanOffset(QPointF(0, 0));
-        viewport.m_pointerActive = true;
-        viewport.m_activeSource = PointerEvent::Mouse;
-        viewport.m_offPagePanArmed = true;
-        viewport.m_offPagePanDragging = false;
+        viewport.m_input.m_pointerActive = true;
+        viewport.m_input.m_activeSource = PointerEvent::Mouse;
+        viewport.m_input.m_offPagePanArmed = true;
+        viewport.m_input.m_offPagePanDragging = false;
         const QPointF onPage =
             viewport.documentToViewport(viewport.pageRect(0).center());
         QTabletEvent stalePress(QEvent::TabletPress, pen, onPage, onPage,
                                 1.0, 0, 0, 0.0, 0.0, 0, Qt::NoModifier,
                                 Qt::LeftButton, Qt::LeftButton);
         QApplication::sendEvent(&viewport, &stalePress);
-        if (viewport.m_offPagePanArmed
-            || viewport.m_activeSource == PointerEvent::Mouse)
+        if (viewport.m_input.m_offPagePanArmed
+            || viewport.m_input.m_activeSource == PointerEvent::Mouse)
             return fail("a stale armed pan still swallowed the stylus press");
         QTabletEvent staleRelease(QEvent::TabletRelease, pen, onPage, onPage,
                                   0.0, 0, 0, 0.0, 0.0, 0, Qt::NoModifier,
@@ -5381,14 +5921,14 @@ public:
         doc->page(0)->addObject(std::move(box));
         viewport.setPanOffset(QPointF(0, 0));
         viewport.startInlineTextEdit(boxRaw, false);
-        if (viewport.m_inlineTextBoxEditor
-            && viewport.m_inlineTextBoxEditor->editor()) {
-            QWidget* deep = viewport.m_inlineTextBoxEditor->editor();
+        if (viewport.m_textBoxes->m_inlineTextBoxEditor
+            && viewport.m_textBoxes->m_inlineTextBoxEditor->editor()) {
+            QWidget* deep = viewport.m_textBoxes->m_inlineTextBoxEditor->editor();
             if (!viewport.pointerOverViewportWidget(
                     deep->mapTo(&viewport, deep->rect().center())))
                 return fail("a widget nested inside an overlay was not excluded");
         }
-        viewport.cancelInlineTextEdit();
+        viewport.m_textBoxes->cancelInlineTextEdit();
         viewport.setPanOffset(QPointF(0, viewport.totalContentSize().height()));
 
         Page* page = doc->page(0);
@@ -5407,7 +5947,7 @@ public:
         QApplication::sendEvent(&viewport, &penPress);
         if (penPress.isAccepted())
             return fail("the canvas swallowed a stylus press on the overlay");
-        if (viewport.m_pointerActive || viewport.m_offPagePanArmed)
+        if (viewport.m_input.m_pointerActive || viewport.m_input.m_offPagePanArmed)
             return fail("a stylus press on the overlay started a canvas gesture");
         if (page->activeLayer()->strokes().size() != strokesBefore)
             return fail("a stylus press on the overlay drew on the page");
@@ -5419,7 +5959,7 @@ public:
         QMouseEvent press(QEvent::MouseButtonPress, overlayCentre, overlayCentre,
                           Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(&viewport, &press);
-        if (viewport.m_pointerActive || viewport.m_offPagePanArmed)
+        if (viewport.m_input.m_pointerActive || viewport.m_input.m_offPagePanArmed)
             return fail("a mouse press on the overlay started a canvas gesture");
         if (page->activeLayer()->strokes().size() != strokesBefore)
             return fail("a mouse press on the overlay drew on the page");
@@ -5434,13 +5974,13 @@ public:
         // ----- An in-flight gesture is not cut short by an overlay -----
         // The regression this guard could cause: a stroke that passes under a
         // bar has to keep receiving moves, which is why every guard is
-        // conditioned on !m_pointerActive.
+        // conditioned on no pointer sequence being active.
         viewport.setPanOffset(QPointF(0, 0));
         const QPointF onPage(450, 300);
         QMouseEvent drawPress(QEvent::MouseButtonPress, onPage, onPage,
                               Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(&viewport, &drawPress);
-        if (!viewport.m_pointerActive)
+        if (!viewport.m_input.m_pointerActive)
             return fail("a press on the page did not start a gesture");
 
         viewport.setPanOffset(QPointF(0, viewport.totalContentSize().height()));
@@ -5448,13 +5988,13 @@ public:
         QMouseEvent drawMove(QEvent::MouseMove, overOverlay, overOverlay,
                              Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(&viewport, &drawMove);
-        if (QLineF(viewport.m_lastPointerPos, overOverlay).length() > 0.01)
+        if (QLineF(viewport.m_input.m_lastPointerPos, overOverlay).length() > 0.01)
             return fail("an in-flight gesture stopped at the overlay");
 
         QMouseEvent drawRelease(QEvent::MouseButtonRelease, overOverlay, overOverlay,
                                 Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(&viewport, &drawRelease);
-        if (viewport.m_pointerActive)
+        if (viewport.m_input.m_pointerActive)
             return fail("the release over the overlay left the gesture open");
 
         viewport.hide();
@@ -5479,6 +6019,7 @@ public:
             return false;
         };
 
+        const CpuCanvas cpu;  // the GPU canvas takes no snapshots
         auto doc = Document::createNew("Snapshot children");
         doc->addPage();
 
@@ -5609,6 +6150,136 @@ public:
     }
 
     /**
+     * @brief Eraser reach is solid-to-solid: the circle touching ink erases it.
+     *
+     * The stroke is a ribbon of width baseThickness, so the eraser disc reaches
+     * its ink as soon as the gap between the eraser edge and the stroke's centre
+     * line drops to half the stroke width. Testing centre-line distance alone
+     * made the user push the circle well into the stroke before anything
+     * happened, which is the opposite complaint from the original bug.
+     */
+    static bool testEraserReachMatchesCursor() {
+        printf("  testEraserReachMatchesCursor... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+        
+        // Thick stroke: half-width 15 units. Its ink reaches out to y = 15.
+        VectorStroke stroke;
+        stroke.color = Qt::black;
+        stroke.baseThickness = 30.0;
+        for (int i = 0; i <= 4; ++i) {
+            StrokePoint pt;
+            pt.pos = QPointF(100.0 + i * 20.0, 0.0);
+            pt.pressure = 1.0;
+            stroke.points.append(pt);
+        }
+        stroke.updateBoundingBox();
+        
+        const qreal radius = 20.0;
+        
+        // Circle just touching the ink: centre line 34 units away, ink to 15,
+        // so the gap is 19 < 20. Must erase.
+        if (!stroke.containsPoint(QPointF(180.0, 34.0), radius))
+            return fail("circle touching the stroke edge did not erase");
+        
+        // Circle clearly clear of the ink: 40 away, gap is 25 > 20. Must not.
+        if (stroke.containsPoint(QPointF(180.0, 40.0), radius))
+            return fail("circle clear of the stroke erased it");
+        
+        // Centre well inside the ink: always a hit.
+        if (!stroke.containsPoint(QPointF(180.0, 0.0), radius))
+            return fail("circle on the stroke did not erase");
+        
+        // Thin stroke must NOT inherit the thick one's reach: half-width 1,
+        // so at 25 away the 20-unit circle still misses.
+        VectorStroke thin = stroke;
+        thin.baseThickness = 2.0;
+        thin.updateBoundingBox();
+        if (thin.containsPoint(QPointF(180.0, 25.0), radius))
+            return fail("thin stroke erased from too far away");
+        if (!thin.containsPoint(QPointF(180.0, 18.0), radius))
+            return fail("thin stroke not erased when the circle overlapped it");
+        
+        // Dots follow the same rule.
+        VectorStroke dot;
+        dot.color = Qt::black;
+        dot.baseThickness = 30.0;
+        StrokePoint dotPt;
+        dotPt.pos = QPointF(0.0, 0.0);
+        dotPt.pressure = 1.0;
+        dot.points.append(dotPt);
+        dot.updateBoundingBox();
+        if (!dot.containsPoint(QPointF(0.0, 34.0), radius))
+            return fail("dot touches circle but was not erased");
+        if (dot.containsPoint(QPointF(0.0, 40.0), radius))
+            return fail("dot clear of circle was erased");
+        
+        printf("PASSED\n");
+        return true;
+    }
+    
+    /**
+     * @brief A fast eraser swipe erases everything it visibly crossed.
+     *
+     * Regression guard for pointer sampling: EraserController::eraseAt() only sees discrete
+     * positions, so without a swept-disc test a stroke lying between two
+     * samples survived even though the eraser passed straight over it.
+     */
+    static bool testEraserSweepClosesSamplingGap() {
+        printf("  testEraserSweepClosesSamplingGap... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+        
+        VectorStroke stroke;
+        stroke.color = Qt::black;
+        stroke.baseThickness = 4.0;
+        for (int i = 0; i <= 4; ++i) {
+            StrokePoint pt;
+            pt.pos = QPointF(50.0 + i * 25.0, 0.0);
+            pt.pressure = 1.0;
+            stroke.points.append(pt);
+        }
+        stroke.updateBoundingBox();
+        
+        // Two samples far apart, on the stroke line: neither disc alone reaches
+        // a stroke segment sitting in the middle of the gap.
+        const QPointF from(0.0, 0.0);
+        const QPointF to(1000.0, 0.0);
+        const qreal smallRadius = 5.0;
+        if (!stroke.intersectsEraserSweep(from, to, smallRadius))
+            return fail("swept eraser missed a stroke on its path");
+        
+        // The same motion must not reach a stroke off the path. 200 units away
+        // is far beyond the 5-unit radius plus the stroke half-width.
+        // Not named `far`: that is a macro in MinGW's windef.h.
+        VectorStroke farStroke;
+        farStroke.color = Qt::black;
+        farStroke.baseThickness = 4.0;
+        for (int i = 0; i <= 4; ++i) {
+            StrokePoint pt;
+            pt.pos = QPointF(50.0 + i * 25.0, 200.0);
+            pt.pressure = 1.0;
+            farStroke.points.append(pt);
+        }
+        farStroke.updateBoundingBox();
+        if (farStroke.intersectsEraserSweep(from, to, smallRadius))
+            return fail("swept eraser erased a stroke far off its path");
+        
+        // A crossing path is caught even though all four endpoints are distant:
+        // a vertical swipe cuts through a horizontal stroke.
+        if (!stroke.intersectsEraserSweep(QPointF(150.0, -100.0), QPointF(150.0, 100.0),
+                                          smallRadius))
+            return fail("swept eraser missed a stroke it crossed");
+        
+        printf("PASSED\n");
+        return true;
+    }
+
+    /**
      * @brief The fill under an unrendered page must match what the page renders to.
      *
      * A PDF page's raster is cleared to white and then lightness-inverted for
@@ -5691,7 +6362,1293 @@ public:
 
     // ===== Run All Unit Tests =====
     
+/**
+     * @brief A partial repaint after erasing must match a full repaint.
+     *
+     * Reproduces the "thin white square/broken stroke" seen while erasing.
+     * Qt paints only the damaged region, with the painter clipped to it, so any
+     * pixel inside that region which the render tiers do NOT paint ends up
+     * showing paper colour only. Comparing a clipped repaint against a fresh
+     * full repaint catches that, whatever the underlying cause.
+     */
+    static bool testEraserPartialRepaintMatchesFull()
+    {
+        printf("  testEraserPartialRepaintMatchesFull... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        // 1.0 exercises the capped cache; 6.0 exceeds MAX_STROKE_CACHE_DIM and
+        // switches to the viewport-clipped Focus tier.
+        const qreal zooms[] = {1.0, 6.0};
+
+        for (qreal zoom : zooms) {
+            auto doc = Document::createNew("Repaint");
+            Page* page = doc->page(0);
+            if (!page || !page->activeLayer())
+                return fail("page has no active layer");
+
+            auto addLine = [&](QPointF a, QPointF b, const char* id) {
+                VectorStroke stroke;
+                stroke.id = QString::fromLatin1(id);
+                stroke.color = Qt::black;
+                stroke.baseThickness = 8.0;
+                for (int i = 0; i <= 40; ++i) {
+                    StrokePoint pt;
+                    pt.pos = a + (b - a) * (i / 40.0);
+                    pt.pressure = 1.0;
+                    stroke.points.append(pt);
+                }
+                stroke.updateBoundingBox();
+                page->activeLayer()->addStroke(stroke);
+            };
+            addLine(QPointF(40, 200), QPointF(760, 200), "long");
+            addLine(QPointF(80, 120), QPointF(720, 300), "diag");
+
+            DocumentViewport viewport;
+            viewport.resize(900, 700);
+            viewport.setAttribute(Qt::WA_DontShowOnScreen, true);
+            viewport.show();
+            QApplication::processEvents();
+            viewport.setDocument(doc.get());
+            viewport.setZoomLevel(zoom);
+            viewport.setLayoutMode(LayoutMode::SingleColumn);
+            QApplication::processEvents();
+
+            // Paint the whole widget into an image, optionally clipped the way
+            // Qt clips a partial update.
+            auto renderInto = [&](QImage* target, const QRegion* clip) {
+                QPainter painter(target);
+                if (clip) {
+                    painter.setClipRegion(*clip);
+                }
+                viewport.render(&painter);
+            };
+            auto renderFull = [&](QImage* target) { renderInto(target, nullptr); };
+
+            // Two identical full renders must agree, or nothing below is sound.
+            QImage probeA(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+            probeA.fill(Qt::transparent);
+            renderFull(&probeA);
+            QImage probeB(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+            probeB.fill(Qt::transparent);
+            renderFull(&probeB);
+            if (probeA != probeB) {
+                printf("FAILED: full renders are not deterministic at zoom %.2f\n", zoom);
+                return false;
+            }
+
+            // The frame the user is looking at before the erase.
+            QImage before = probeB;
+
+            // Erase a bite out of the long stroke.
+            const QRectF page0 = viewport.pageRect(0);
+            const QPointF hit =
+                viewport.documentToViewport(QPointF(page0.center().x(), 200.0));
+            PointerEvent pe;
+            pe.type = PointerEvent::Press;
+            pe.source = PointerEvent::Stylus;
+            pe.viewportPos = hit;
+            pe.button = Qt::LeftButton;
+            pe.pressure = 1.0;
+            pe.pageHit = viewport.viewportToPage(hit);
+
+            viewport.setCurrentTool(ToolType::Eraser);
+            viewport.setEraserMode(DocumentViewport::EraserMode::Partial);
+            viewport.setEraserSize(25.0);
+            viewport.handlePointerEvent(pe);
+
+            // The region the erase asked to repaint: the cursor disc plus the
+            // removed stroke's padded bounds, clipped to the widget (this
+            // mirrors DocumentViewport::removedStrokeViewportRect).
+            const qreal pad = 25.0 * zoom + 40.0;
+            QRegion region(QRectF(hit.x() - pad, hit.y() - pad, pad * 2, pad * 2)
+                               .toAlignedRect());
+            if (const VectorLayer* layer = page->activeLayer()) {
+                const QPointF origin = viewport.pagePosition(0);
+                for (const VectorStroke& stroke : layer->strokes()) {
+                    const QRectF docRect = stroke.boundingBox.translated(origin);
+                    const QRectF vpRect =
+                        QRectF(viewport.documentToViewport(docRect.topLeft()),
+                               viewport.documentToViewport(docRect.bottomRight()))
+                            .normalized()
+                            .intersected(QRectF(viewport.rect()));
+                    region += vpRect.toAlignedRect();
+                }
+            }
+
+            // A clipped repaint on top of the previous frame, which is exactly
+            // what Qt does when only part of the widget is damaged.
+            QImage partial = before;
+            renderInto(&partial, &region);
+
+            // Ground truth: the same layer state painted from scratch.
+            for (int i = 0; i < doc->pageCount(); ++i) {
+                Page* p = doc->page(i);
+                if (!p) continue;
+                for (int l = 0; l < p->layerCount(); ++l) {
+                    if (VectorLayer* layer = p->layer(l)) {
+                        layer->invalidateStrokeCache();
+                    }
+                }
+            }
+            QImage reference(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+            reference.fill(Qt::transparent);
+            renderFull(&reference);
+
+            int diff = 0;
+            QRect diffBounds;
+            for (int y = 0; y < reference.height(); ++y) {
+                for (int x = 0; x < reference.width(); ++x) {
+                    if (partial.pixel(x, y) == reference.pixel(x, y)) {
+                        continue;
+                    }
+                    ++diff;
+                    diffBounds = diffBounds.isNull() ? QRect(x, y, 1, 1)
+                                                     : diffBounds.united(QRect(x, y, 1, 1));
+                }
+            }
+            if (diff > 0) {
+                partial.save(QStringLiteral("/tmp/sn_partial_%1.png").arg(zoom));
+                reference.save(QStringLiteral("/tmp/sn_ref_%1.png").arg(zoom));
+                printf("FAILED: zoom %.2f left %d pixel(s) differing, bbox=(%d,%d %dx%d)\n",
+                       zoom, diff, diffBounds.x(), diffBounds.y(),
+                       diffBounds.width(), diffBounds.height());
+                return false;
+            }
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+/**
+     * @brief Patching the focus cache must not leave a hairline seam.
+     *
+     * Regression for the thin background-coloured line that appeared along the
+     * erased area at high zoom: the focus-cache patch cleared an *antialiased*
+     * rect (bleeding half a pixel outwards) and then redrew clipped to the
+     * exact same edge, so the bleed was left neither cleared nor redrawn.
+     * Comparing a patched cache against a rebuilt one catches any such seam.
+     */
+    static bool testFocusCachePatchHasNoSeam()
+    {
+        printf("  testFocusCachePatchHasNoSeam... ");
+
+        const QSizeF pageSize(1000, 1200);
+        const qreal zoom = 6.0;
+        const qreal dpr = 1.0;
+        // Deliberately fractional: integer edges hide the class of bug below.
+        const QRectF focusRect(200.3, 300.7, 300.5, 300.9);
+
+        auto makeLine = [](QPointF a, QPointF b, const char* id) {
+            VectorStroke stroke;
+            stroke.id = QString::fromLatin1(id);
+            stroke.color = Qt::black;
+            stroke.baseThickness = 8.0;
+            for (int i = 0; i <= 60; ++i) {
+                StrokePoint pt;
+                pt.pos = a + (b - a) * (i / 60.0);
+                pt.pressure = 1.0;
+                stroke.points.append(pt);
+            }
+            stroke.updateBoundingBox();
+            return stroke;
+        };
+
+        VectorLayer layer;
+        const VectorStroke horizontal = makeLine({60, 450}, {940, 450}, "h");
+        layer.addStroke(horizontal);
+        // Crosses the erased stroke's padded bounds, which is where the seam
+        // shows up: ink cut off by the patch boundary.
+        layer.addStroke(makeLine({100, 300}, {900, 600}, "d"));
+
+        auto renderFocus = [&](VectorLayer& target) {
+            QImage image(qRound(pageSize.width() * zoom), qRound(pageSize.height() * zoom),
+                         QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::white);
+            QPainter painter(&image);
+            painter.scale(zoom, zoom);
+            target.renderTiered(painter, pageSize, zoom, dpr,
+                                VectorLayer::RenderTier::Focus, focusRect);
+            painter.end();
+            return image;
+        };
+
+        renderFocus(layer);   // Build the focus cache.
+
+        const QVector<VectorStroke> fragments =
+            horizontal.subtractEraserSweep(QPointF(350, 450), QPointF(350, 450), 30.0);
+        if (fragments.size() != 2) {
+            printf("FAILED: expected the stroke to be split in two, got %lld\n",
+                   static_cast<long long>(fragments.size()));
+            return false;
+        }
+        if (!layer.replaceStroke(horizontal.id, fragments)) {
+            printf("FAILED: replaceStroke did not find the stroke\n");
+            return false;
+        }
+        const QImage patched = renderFocus(layer);
+
+        layer.releaseFocusCache();   // Force a clean rebuild of the same state.
+        const QImage rebuilt = renderFocus(layer);
+
+        int diff = 0;
+        QRect diffBounds;
+        for (int y = 0; y < patched.height(); ++y) {
+            for (int x = 0; x < patched.width(); ++x) {
+                if (patched.pixel(x, y) == rebuilt.pixel(x, y)) {
+                    continue;
+                }
+                ++diff;
+                diffBounds = diffBounds.isNull() ? QRect(x, y, 1, 1)
+                                                 : diffBounds.united(QRect(x, y, 1, 1));
+            }
+        }
+        if (diff > 0) {
+            printf("FAILED: patched focus cache differs from a rebuild in %d pixel(s), "
+                   "bbox=(%d,%d %dx%d)\n", diff, diffBounds.x(), diffBounds.y(),
+                   diffBounds.width(), diffBounds.height());
+            return false;
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+/**
+     * @brief The partial eraser repaints only what a cut changed - and all of it.
+     *
+     * A cut returns `changedBounds`, and VectorLayer::replaceStroke() patches
+     * just that instead of the whole stroke's bounds. Two things can go wrong:
+     * the region is too big (long strokes repaint everything: slow), or too
+     * small (the renderer smooths points with Catmull-Rom, so a cut reshapes
+     * the curve beyond the erased stretch; a too-tight patch leaves stale ink).
+     * This checks both, at zooms where the patch margin differs a lot.
+     */
+    static bool testPartialEraseDirtyHintIsLocalAndExact()
+    {
+        printf("  testPartialEraseDirtyHintIsLocalAndExact... ");
+
+        const QSizeF pageSize(1000, 800);
+        const qreal dpr = 1.0;
+        const QRectF focusRect(QPointF(0, 0), pageSize);
+
+        // Sparse points on a curve: long segments are where a window that is
+        // too small would show (the Catmull-Rom curve bulges between them).
+        auto makeStroke = [](const char* id, const QVector<QPointF>& pts, qreal thickness) {
+            VectorStroke stroke;
+            stroke.id = QString::fromLatin1(id);
+            stroke.color = Qt::black;
+            stroke.baseThickness = thickness;
+            for (const QPointF& p : pts) {
+                StrokePoint pt;
+                pt.pos = p;
+                pt.pressure = 1.0;
+                stroke.points.append(pt);
+            }
+            stroke.updateBoundingBox();
+            return stroke;
+        };
+
+        QVector<QPointF> wave;
+        for (int i = 0; i <= 150; ++i) {
+            const qreal x = 40.0 + i * 6.0;
+            wave.append(QPointF(x, 400.0 + 120.0 * std::sin(i * 0.15)));
+        }
+        QVector<QPointF> sparse;
+        sparse << QPointF(60, 700) << QPointF(250, 560) << QPointF(430, 720)
+               << QPointF(640, 540) << QPointF(940, 700);
+
+        struct Case { const char* name; VectorStroke stroke; QPointF at; qreal radius; };
+        const QVector<Case> cases = {
+            {"dense wave, nick", makeStroke("w", wave, 6.0), wave[75], 14.0},
+            {"dense wave, end", makeStroke("w", wave, 6.0), wave[3], 20.0},
+            {"sparse polyline", makeStroke("s", sparse, 10.0), QPointF(335, 640), 30.0},
+            {"two-point line", makeStroke("l", {QPointF(50, 100), QPointF(950, 300)}, 8.0),
+             QPointF(500, 200), 25.0},
+        };
+
+        for (const qreal zoom : {0.25, 0.5, 2.0}) {
+            for (const Case& c : cases) {
+                VectorLayer layer;
+                layer.addStroke(c.stroke);
+                // Something else crossing the cut region and the stroke's bounds.
+                layer.addStroke(makeStroke("x", {QPointF(50, 60), QPointF(950, 760)}, 12.0));
+
+                auto renderFocus = [&](VectorLayer& target) {
+                    QImage image(qRound(pageSize.width() * zoom), qRound(pageSize.height() * zoom),
+                                 QImage::Format_ARGB32_Premultiplied);
+                    image.fill(Qt::white);
+                    QPainter painter(&image);
+                    painter.scale(zoom, zoom);
+                    target.renderTiered(painter, pageSize, zoom, dpr,
+                                        VectorLayer::RenderTier::Focus, focusRect);
+                    painter.end();
+                    return image;
+                };
+                renderFocus(layer);   // Build the cache.
+
+                QRectF changed;
+                const QVector<VectorStroke> fragments =
+                    c.stroke.subtractEraserSweep(c.at, c.at, c.radius, &changed);
+                if (fragments.size() == 1 && fragments.first().id == c.stroke.id) {
+                    printf("FAILED: '%s' was not cut\n", c.name);
+                    return false;
+                }
+                if (changed.isNull()) {
+                    printf("FAILED: '%s' reported no changed region\n", c.name);
+                    return false;
+                }
+                // Local: the dense wave's bounds span the page; a nick must not.
+                if (c.stroke.points.size() > 100 &&
+                    changed.width() > c.stroke.boundingBox.width() * 0.25) {
+                    printf("FAILED: '%s' changed region %.0fx%.0f is not local (stroke %.0f wide)\n",
+                           c.name, changed.width(), changed.height(),
+                           c.stroke.boundingBox.width());
+                    return false;
+                }
+
+                layer.replaceStroke(c.stroke.id, fragments, changed);
+                const QImage patched = renderFocus(layer);
+                layer.releaseFocusCache();
+                const QImage rebuilt = renderFocus(layer);
+
+                // Untouched ink is re-rendered from different polygon vertices
+                // (the fragment ends), so antialiasing can differ by a few
+                // levels along the whole stroke. Stale or missing ink differs
+                // by far more, so a small tolerance still catches the bugs.
+                int diff = 0;
+                int maxDelta = 0;
+                for (int y = 0; y < patched.height(); ++y) {
+                    for (int x = 0; x < patched.width(); ++x) {
+                        const QRgb a = patched.pixel(x, y);
+                        const QRgb b = rebuilt.pixel(x, y);
+                        const int delta = qMax(qMax(qAbs(qRed(a) - qRed(b)), qAbs(qGreen(a) - qGreen(b))),
+                                               qAbs(qBlue(a) - qBlue(b)));
+                        if (delta > 4) {
+                            ++diff;
+                            maxDelta = qMax(maxDelta, delta);
+                        }
+                    }
+                }
+                if (diff > 0) {
+                    printf("FAILED: '%s' at zoom %.2f: patch differs from rebuild in %d pixel(s), "
+                           "max delta %d\n", c.name, zoom, diff, maxDelta);
+                    return false;
+                }
+            }
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+/**
+     * @brief Cuts land on the right spot, skip far segments, and leave no debris.
+     *
+     * - The cut position is exact (bisection), also for the lasso polygon.
+     * - Segments outside the eraser's reach are skipped without sampling and
+     *   must come through untouched.
+     * - A remnant far shorter than any visible mark is dropped instead of
+     *   being kept as a round-capped blob.
+     */
+    static bool testPartialCutPositionsAndSlivers()
+    {
+        printf("  testPartialCutPositionsAndSlivers... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        // Horizontal line, 5 units between points, y = 50, x = 0..1000.
+        VectorStroke line;
+        line.id = QStringLiteral("line");
+        line.color = Qt::black;
+        line.baseThickness = 6.0;
+        for (int i = 0; i <= 200; ++i) {
+            StrokePoint pt;
+            pt.pos = QPointF(i * 5.0, 50.0);
+            pt.pressure = 1.0;
+            line.points.append(pt);
+        }
+        line.updateBoundingBox();
+
+        // Disc nick: erased x in (493, 507).
+        QVector<VectorStroke> pieces = line.subtractEraserSweep(QPointF(500, 50), QPointF(500, 50), 7.0);
+        if (pieces.size() != 2) return fail("nick should split the line in two");
+        if (qAbs(pieces[0].points.last().pos.x() - 493.0) > 0.01 ||
+            qAbs(pieces[1].points.first().pos.x() - 507.0) > 0.01) {
+            return fail("disc cut is not at the capsule boundary");
+        }
+        // Every segment away from the nick is carried over verbatim.
+        // 99 original points (x = 0..490) plus the cut point, and the mirror.
+        if (pieces[0].points.size() != 100 || pieces[1].points.size() != 100) {
+            return fail("far segments were not kept as-is");
+        }
+
+        // Lasso over x in (493, 507) cuts at the same place.
+        const QPolygonF lasso(QVector<QPointF>{QPointF(493, 0), QPointF(507, 0),
+                                               QPointF(507, 100), QPointF(493, 100)});
+        pieces = line.subtractPolygon(lasso);
+        if (pieces.size() != 2) return fail("lasso should split the line in two");
+        if (qAbs(pieces[0].points.last().pos.x() - 493.0) > 0.01 ||
+            qAbs(pieces[1].points.first().pos.x() - 507.0) > 0.01) {
+            return fail("lasso cut is not at the polygon edge");
+        }
+
+        // Missing entirely: the original comes back with its id.
+        pieces = line.subtractEraserSweep(QPointF(500, 400), QPointF(500, 400), 7.0);
+        if (pieces.size() != 1 || pieces.first().id != line.id) {
+            return fail("a miss must return the stroke unchanged");
+        }
+
+        // Leaves 0.2 units at the start: a sliver, not a stroke.
+        pieces = line.subtractEraserSweep(QPointF(20.2, 50), QPointF(20.2, 50), 20.0);
+        if (pieces.size() != 1) {
+            printf("FAILED: expected only the long remainder, got %lld fragments\n",
+                   static_cast<long long>(pieces.size()));
+            return false;
+        }
+        if (pieces.first().points.first().pos.x() < 40.0) {
+            return fail("the long remainder should start at the cut");
+        }
+
+        // A normal short remainder (3 units) survives.
+        pieces = line.subtractEraserSweep(QPointF(23, 50), QPointF(23, 50), 20.0);
+        if (pieces.size() != 2) return fail("a 3-unit remainder is a real mark and must stay");
+
+        printf("PASSED\n");
+        return true;
+    }
+
+/**
+     * @brief One eraser pass must cost one undo entry.
+     *
+     * The eraser fires on press and on every move, and each call used to push
+     * its own action. A single sweep therefore filled MAX_UNDO and pushed real
+     * earlier work out of reach, and undoing the sweep took dozens of Ctrl+Z.
+     *
+     * Partial mode is always one entry per pass (its fragments only make sense
+     * together with the stroke they replaced). Whole-stroke mode follows the
+     * grouping setting, which this also pins down.
+     */
+    static bool testEraserUndoIsOnePerGesture()
+    {
+        printf("  testEraserUndoIsOnePerGesture... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        auto buildDoc = [](int strokeCount, const char* name) {
+            auto doc = Document::createNew(name);
+            Page* page = doc->page(0);
+            if (!page || !page->activeLayer())
+                return doc;
+            for (int i = 0; i < strokeCount; ++i) {
+                VectorStroke stroke;
+                stroke.id = QStringLiteral("%1-%2").arg(QLatin1String(name)).arg(i);
+                stroke.color = Qt::black;
+                stroke.baseThickness = 8.0;
+                const qreal y = 120.0 + i * 60.0;
+                for (int k = 0; k <= 40; ++k) {
+                    StrokePoint pt;
+                    pt.pos = QPointF(60.0 + k * 18.0, y);
+                    pt.pressure = 1.0;
+                    stroke.points.append(pt);
+                }
+                stroke.updateBoundingBox();
+                page->activeLayer()->addStroke(stroke);
+            }
+            return doc;
+        };
+
+        // ---- Partial eraser: one pass over one stroke, many move events ----
+        {
+            auto doc = buildDoc(1, "PartialUndo");
+            DocumentViewport viewport;
+            viewport.resize(1000, 700);
+            viewport.setAttribute(Qt::WA_DontShowOnScreen, true);
+            viewport.show();
+            QApplication::processEvents();
+            viewport.setDocument(doc.get());
+            viewport.setZoomLevel(1.0);
+            viewport.setLayoutMode(LayoutMode::SingleColumn);
+            QApplication::processEvents();
+
+            viewport.setCurrentTool(ToolType::Eraser);
+            viewport.setEraserMode(DocumentViewport::EraserMode::Partial);
+            viewport.setEraserSize(20.0);
+
+            const QRectF page0 = viewport.pageRect(0);
+            auto event = [&](PointerEvent::Type type, qreal pageX) {
+                PointerEvent pe;
+                pe.type = type;
+                pe.source = PointerEvent::Stylus;
+                pe.viewportPos = viewport.documentToViewport(
+                    QPointF(pageX, page0.center().y() - page0.height() / 2 + 120.0));
+                pe.button = Qt::LeftButton;
+                pe.pressure = 1.0;
+                pe.pageHit = viewport.viewportToPage(pe.viewportPos);
+                return pe;
+            };
+
+            viewport.handlePointerEvent(event(PointerEvent::Press, 300.0));
+            for (int i = 1; i <= 12; ++i) {
+                viewport.handlePointerEvent(event(PointerEvent::Move, 300.0 + i * 12.0));
+            }
+            viewport.handlePointerEvent(event(PointerEvent::Release, 300.0 + 12 * 12.0));
+
+            Page* page = doc->page(0);
+            const int afterErase = page->activeLayer()->strokeCount();
+            if (afterErase <= 1) {
+                printf("FAILED: the partial erase did not cut the stroke (layers=%d)\n",
+                       afterErase);
+                return false;
+            }
+
+            viewport.undo();
+            if (page->activeLayer()->strokeCount() != 1) {
+                printf("FAILED: one undo did not restore the original stroke "
+                       "(have %d strokes)\n", page->activeLayer()->strokeCount());
+                return false;
+            }
+            if (viewport.canUndo()) {
+                printf("FAILED: the pass left extra undo entries behind\n");
+                return false;
+            }
+        }
+
+        // ---- Whole-stroke, PerGesture: one sweep over 3 strokes, one undo ----
+        {
+            auto doc = buildDoc(3, "GroupUndo");
+            DocumentViewport::setEraserUndoGrouping(
+                DocumentViewport::EraserUndoGrouping::PerGesture);
+            DocumentViewport viewport;
+            viewport.resize(1000, 700);
+            viewport.setAttribute(Qt::WA_DontShowOnScreen, true);
+            viewport.show();
+            QApplication::processEvents();
+            viewport.setDocument(doc.get());
+            viewport.setZoomLevel(1.0);
+            viewport.setLayoutMode(LayoutMode::SingleColumn);
+            QApplication::processEvents();
+
+            viewport.setCurrentTool(ToolType::Eraser);
+            viewport.setEraserMode(DocumentViewport::EraserMode::Normal);
+            viewport.setEraserSize(40.0);
+
+            const QRectF page0 = viewport.pageRect(0);
+            auto event = [&](PointerEvent::Type type, qreal pageY) {
+                PointerEvent pe;
+                pe.type = type;
+                pe.source = PointerEvent::Stylus;
+                pe.viewportPos = viewport.documentToViewport(
+                    QPointF(page0.center().x(), page0.top() + pageY));
+                pe.button = Qt::LeftButton;
+                pe.pressure = 1.0;
+                pe.pageHit = viewport.viewportToPage(pe.viewportPos);
+                return pe;
+            };
+
+            // Sweep down across all three strokes (y = 120, 180, 240).
+            viewport.handlePointerEvent(event(PointerEvent::Press, 110.0));
+            for (int i = 1; i <= 8; ++i) {
+                viewport.handlePointerEvent(event(PointerEvent::Move, 110.0 + i * 20.0));
+            }
+            viewport.handlePointerEvent(event(PointerEvent::Release, 270.0));
+
+            Page* page = doc->page(0);
+            if (page->activeLayer()->strokeCount() != 0) {
+                printf("FAILED: the sweep did not erase all strokes (%d left)\n",
+                       page->activeLayer()->strokeCount());
+                return false;
+            }
+            viewport.undo();
+            if (page->activeLayer()->strokeCount() != 3) {
+                printf("FAILED: PerGesture undo restored %d of 3 strokes\n",
+                       page->activeLayer()->strokeCount());
+                return false;
+            }
+            if (viewport.canUndo()) {
+                printf("FAILED: PerGesture left extra undo entries behind\n");
+                return false;
+            }
+        }
+
+        // ---- Whole-stroke, PerStroke: same sweep, three separate undos ----
+        {
+            auto doc = buildDoc(3, "PerStrokeUndo");
+            DocumentViewport::setEraserUndoGrouping(
+                DocumentViewport::EraserUndoGrouping::PerStroke);
+            DocumentViewport viewport;
+            viewport.resize(1000, 700);
+            viewport.setAttribute(Qt::WA_DontShowOnScreen, true);
+            viewport.show();
+            QApplication::processEvents();
+            viewport.setDocument(doc.get());
+            viewport.setZoomLevel(1.0);
+            viewport.setLayoutMode(LayoutMode::SingleColumn);
+            QApplication::processEvents();
+
+            viewport.setCurrentTool(ToolType::Eraser);
+            viewport.setEraserMode(DocumentViewport::EraserMode::Normal);
+            viewport.setEraserSize(40.0);
+
+            const QRectF page0 = viewport.pageRect(0);
+            auto event = [&](PointerEvent::Type type, qreal pageY) {
+                PointerEvent pe;
+                pe.type = type;
+                pe.source = PointerEvent::Stylus;
+                pe.viewportPos = viewport.documentToViewport(
+                    QPointF(page0.center().x(), page0.top() + pageY));
+                pe.button = Qt::LeftButton;
+                pe.pressure = 1.0;
+                pe.pageHit = viewport.viewportToPage(pe.viewportPos);
+                return pe;
+            };
+
+            viewport.handlePointerEvent(event(PointerEvent::Press, 110.0));
+            for (int i = 1; i <= 8; ++i) {
+                viewport.handlePointerEvent(event(PointerEvent::Move, 110.0 + i * 20.0));
+            }
+            viewport.handlePointerEvent(event(PointerEvent::Release, 270.0));
+
+            Page* page = doc->page(0);
+            if (page->activeLayer()->strokeCount() != 0) {
+                printf("FAILED: the sweep did not erase all strokes (%d left)\n",
+                       page->activeLayer()->strokeCount());
+                return false;
+            }
+
+            // Each Ctrl+Z brings back exactly one stroke.
+            for (int restored = 1; restored <= 3; ++restored) {
+                viewport.undo();
+                if (page->activeLayer()->strokeCount() != restored) {
+                    printf("FAILED: PerStroke undo %d restored %d strokes, expected %d\n",
+                           restored, page->activeLayer()->strokeCount(), restored);
+                    return false;
+                }
+            }
+            if (viewport.canUndo()) {
+                printf("FAILED: PerStroke left extra undo entries behind\n");
+                return false;
+            }
+        }
+
+        // Leave the static setting as the rest of the suite expects it.
+        DocumentViewport::setEraserUndoGrouping(
+            DocumentViewport::EraserUndoGrouping::PerGesture);
+
+        printf("PASSED\n");
+        return true;
+    }
+
+/**
+     * @brief Lasso erasing must repaint the whole stroke it removed.
+     *
+     * Regression for stale ink left behind by the lasso eraser: it deletes
+     * strokes whose bounding box extends past the lasso, but repaired the
+     * stroke cache using only the lasso bounds. The ink outside that rect
+     * stayed in the cached pixmap, and since the stroke was already gone from
+     * the layer it could not be erased again - it only vanished once something
+     * unrelated rebuilt the cache (e.g. scrolling).
+     */
+    static bool testLassoEraseRepaintsRemovedStrokes()
+    {
+        printf("  testLassoEraseRepaintsRemovedStrokes... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        auto doc = Document::createNew("Lasso repaint");
+        Page* page = doc->page(0);
+        if (!page || !page->activeLayer())
+            return fail("page has no active layer");
+
+        auto addLine = [&](QPointF a, QPointF b, const char* id) {
+            VectorStroke stroke;
+            stroke.id = QString::fromLatin1(id);
+            stroke.color = Qt::black;
+            stroke.baseThickness = 8.0;
+            for (int i = 0; i <= 60; ++i) {
+                StrokePoint pt;
+                pt.pos = a + (b - a) * (i / 60.0);
+                pt.pressure = 1.0;
+                stroke.points.append(pt);
+            }
+            stroke.updateBoundingBox();
+            page->activeLayer()->addStroke(stroke);
+        };
+        // Long enough to stick out well beyond the lasso on both sides.
+        addLine(QPointF(40, 200), QPointF(560, 200), "long");
+        addLine(QPointF(40, 120), QPointF(560, 120), "untouched");
+
+        DocumentViewport viewport;
+        viewport.resize(700, 500);
+        viewport.setAttribute(Qt::WA_DontShowOnScreen, true);
+        viewport.show();
+        QApplication::processEvents();
+        viewport.setDocument(doc.get());
+        viewport.setZoomLevel(1.0);
+        viewport.setLayoutMode(LayoutMode::SingleColumn);
+        QApplication::processEvents();
+
+        auto renderFull = [&](QImage* target) {
+            QPainter painter(target);
+            viewport.render(&painter);
+        };
+
+        auto event = [&](PointerEvent::Type type, QPointF pagePoint) {
+            PointerEvent pe;
+            pe.type = type;
+            pe.source = PointerEvent::Stylus;
+            pe.viewportPos = viewport.documentToViewport(pagePoint);
+            pe.button = Qt::LeftButton;
+            pe.pressure = 1.0;
+            pe.pageHit = viewport.viewportToPage(pe.viewportPos);
+            return pe;
+        };
+
+        // Warm the caches so the erase patches them instead of rebuilding.
+        QImage warm(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+        warm.fill(Qt::transparent);
+        renderFull(&warm);
+
+        // A small lasso across the middle of the long stroke.
+        viewport.setCurrentTool(ToolType::Eraser);
+        viewport.setEraserMode(DocumentViewport::EraserMode::Lasso);
+        viewport.handlePointerEvent(event(PointerEvent::Press, QPointF(280, 170)));
+        viewport.handlePointerEvent(event(PointerEvent::Move, QPointF(340, 170)));
+        viewport.handlePointerEvent(event(PointerEvent::Move, QPointF(340, 230)));
+        viewport.handlePointerEvent(event(PointerEvent::Move, QPointF(280, 230)));
+        viewport.handlePointerEvent(event(PointerEvent::Release, QPointF(280, 170)));
+
+        // The intersecting stroke is gone; the other one survives.
+        if (page->activeLayer()->strokeCount() != 1) {
+            printf("FAILED: lasso removed %d stroke(s), expected 1 left\n",
+                   1 - page->activeLayer()->strokeCount());
+            return false;
+        }
+
+        QImage afterErase(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+        afterErase.fill(Qt::transparent);
+        renderFull(&afterErase);
+
+        // Same state, caches rebuilt from scratch: this is what the screen
+        // ought to look like.
+        for (int l = 0; l < page->layerCount(); ++l) {
+            if (VectorLayer* layer = page->layer(l)) {
+                layer->invalidateStrokeCache();
+            }
+        }
+        QImage rebuilt(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+        rebuilt.fill(Qt::transparent);
+        renderFull(&rebuilt);
+
+        int diff = 0;
+        QRect diffBounds;
+        for (int y = 0; y < rebuilt.height(); ++y) {
+            for (int x = 0; x < rebuilt.width(); ++x) {
+                if (afterErase.pixel(x, y) == rebuilt.pixel(x, y)) {
+                    continue;
+                }
+                ++diff;
+                diffBounds = diffBounds.isNull() ? QRect(x, y, 1, 1)
+                                                 : diffBounds.united(QRect(x, y, 1, 1));
+            }
+        }
+        if (diff > 0) {
+            afterErase.save(QStringLiteral("/tmp/sn_lasso_cached.png"));
+            rebuilt.save(QStringLiteral("/tmp/sn_lasso_rebuilt.png"));
+            printf("FAILED: %d stale pixel(s) after the lasso erase, bbox=(%d,%d %dx%d)\n",
+                   diff, diffBounds.x(), diffBounds.y(),
+                   diffBounds.width(), diffBounds.height());
+            return false;
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+/**
+     * @brief The partial lasso cuts strokes at the region edge, keeping the rest.
+     *
+     * Unlike the whole-stroke lasso, a stroke crossing the region must survive
+     * outside it - that is the difference between the two lasso erasers.
+     */
+    static bool testPartialLassoEraseKeepsOutside()
+    {
+        printf("  testPartialLassoEraseKeepsOutside... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        auto doc = Document::createNew("Partial lasso");
+        Page* page = doc->page(0);
+        if (!page || !page->activeLayer())
+            return fail("page has no active layer");
+
+        auto addLine = [&](QPointF a, QPointF b, const char* id) {
+            VectorStroke stroke;
+            stroke.id = QString::fromLatin1(id);
+            stroke.color = Qt::black;
+            stroke.baseThickness = 8.0;
+            for (int i = 0; i <= 60; ++i) {
+                StrokePoint pt;
+                pt.pos = a + (b - a) * (i / 60.0);
+                pt.pressure = 1.0;
+                stroke.points.append(pt);
+            }
+            stroke.updateBoundingBox();
+            page->activeLayer()->addStroke(stroke);
+        };
+        // Crosses the lasso; must end up split in two.
+        addLine(QPointF(40, 200), QPointF(560, 200), "crossing");
+        // Entirely outside; must be untouched.
+        addLine(QPointF(40, 100), QPointF(560, 100), "outside");
+
+        DocumentViewport viewport;
+        viewport.resize(700, 500);
+        viewport.setAttribute(Qt::WA_DontShowOnScreen, true);
+        viewport.show();
+        QApplication::processEvents();
+        viewport.setDocument(doc.get());
+        viewport.setZoomLevel(1.0);
+        viewport.setLayoutMode(LayoutMode::SingleColumn);
+        QApplication::processEvents();
+
+        auto renderFull = [&](QImage* target) {
+            QPainter painter(target);
+            viewport.render(&painter);
+        };
+
+        auto event = [&](PointerEvent::Type type, QPointF pagePoint) {
+            PointerEvent pe;
+            pe.type = type;
+            pe.source = PointerEvent::Stylus;
+            pe.viewportPos = viewport.documentToViewport(pagePoint);
+            pe.button = Qt::LeftButton;
+            pe.pressure = 1.0;
+            pe.pageHit = viewport.viewportToPage(pe.viewportPos);
+            return pe;
+        };
+
+        QImage warm(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+        warm.fill(Qt::transparent);
+        renderFull(&warm);
+
+        viewport.setCurrentTool(ToolType::Eraser);
+        viewport.setEraserMode(DocumentViewport::EraserMode::LassoPartial);
+        viewport.handlePointerEvent(event(PointerEvent::Press, QPointF(280, 170)));
+        viewport.handlePointerEvent(event(PointerEvent::Move, QPointF(340, 170)));
+        viewport.handlePointerEvent(event(PointerEvent::Move, QPointF(340, 230)));
+        viewport.handlePointerEvent(event(PointerEvent::Move, QPointF(280, 230)));
+        viewport.handlePointerEvent(event(PointerEvent::Release, QPointF(280, 170)));
+
+        // The crossing stroke is now two fragments; the outside one is intact.
+        if (page->activeLayer()->strokeCount() != 3) {
+            printf("FAILED: expected 3 strokes after the cut (2 fragments + 1 intact), got %d\n",
+                   page->activeLayer()->strokeCount());
+            return false;
+        }
+
+        // The fragments must stop at the lasso edges, not run through it.
+        bool sawLeft = false;
+        bool sawRight = false;
+        for (const VectorStroke& stroke : page->activeLayer()->strokes()) {
+            const qreal x0 = stroke.points.first().pos.x();
+            const qreal x1 = stroke.points.last().pos.x();
+            const qreal y = stroke.points.first().pos.y();
+            if (qFuzzyCompare(y, 100.0)) {
+                if (!qFuzzyCompare(x0, 40.0) || !qFuzzyCompare(x1, 560.0)) {
+                    printf("FAILED: the untouched stroke was modified\n");
+                    return false;
+                }
+                continue;
+            }
+            if (x1 < 300.0) {
+                sawLeft = true;
+                if (x1 > 288.0) {
+                    printf("FAILED: left fragment runs into the lasso (ends at %.1f)\n", x1);
+                    return false;
+                }
+            } else {
+                sawRight = true;
+                if (x0 < 312.0) {
+                    printf("FAILED: right fragment starts inside the lasso (at %.1f)\n", x0);
+                    return false;
+                }
+            }
+        }
+        if (!sawLeft || !sawRight) {
+            printf("FAILED: the crossing stroke was not split in two\n");
+            return false;
+        }
+
+        // Repaint must match a rebuilt cache (no stale ink inside the region).
+        QImage afterCut(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+        afterCut.fill(Qt::transparent);
+        renderFull(&afterCut);
+        for (int l = 0; l < page->layerCount(); ++l) {
+            if (VectorLayer* layer = page->layer(l)) {
+                layer->invalidateStrokeCache();
+            }
+        }
+        QImage rebuilt(viewport.size(), QImage::Format_ARGB32_Premultiplied);
+        rebuilt.fill(Qt::transparent);
+        renderFull(&rebuilt);
+        if (afterCut != rebuilt) {
+            printf("FAILED: the cut left stale pixels (cache differs from a rebuild)\n");
+            return false;
+        }
+
+        // One undo restores the single original stroke and nothing else.
+        viewport.undo();
+        if (page->activeLayer()->strokeCount() != 2) {
+            printf("FAILED: undo left %d strokes, expected the 2 originals\n",
+                   page->activeLayer()->strokeCount());
+            return false;
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+    // ===== Eraser test helpers =====
+
+    /// Pointer event at a document-space point.
+    static PointerEvent eraserEventAt(DocumentViewport& vp, PointerEvent::Type type,
+                                      QPointF docPt)
+    {
+        PointerEvent pe;
+        pe.type = type;
+        pe.source = PointerEvent::Stylus;
+        pe.viewportPos = vp.documentToViewport(docPt);
+        pe.button = Qt::LeftButton;
+        pe.pressure = 1.0;
+        pe.pageHit = vp.viewportToPage(pe.viewportPos);
+        return pe;
+    }
+
+    /// Straight stroke from a to b with n segments, full pressure.
+    static VectorStroke eraserTestLine(const QString& id, QPointF a, QPointF b, int n,
+                                       qreal thickness, QColor color = Qt::black)
+    {
+        VectorStroke s;
+        s.id = id;
+        s.color = color;
+        s.baseThickness = thickness;
+        for (int i = 0; i <= n; ++i) {
+            StrokePoint pt;
+            pt.pos = a + (b - a) * (double(i) / n);
+            pt.pressure = 1.0;
+            s.points.append(pt);
+        }
+        s.updateBoundingBox();
+        return s;
+    }
+
+    static void eraserTestSetupPaged(DocumentViewport& vp, Document* doc, int w, int h,
+                                     qreal zoom)
+    {
+        vp.resize(w, h);
+        vp.setAttribute(Qt::WA_DontShowOnScreen, true);
+        vp.show();
+        QApplication::processEvents();
+        vp.setDocument(doc);
+        vp.setZoomLevel(zoom);
+        vp.setLayoutMode(LayoutMode::SingleColumn);
+        QApplication::processEvents();
+    }
+
+    /**
+     * @brief Partial-erasing the only stroke of an edgeless tile frees the tile.
+     *
+     * The gesture snapshot used to hold a raw Page*, which dangled as soon as
+     * Document::removeTileIfEmpty() dropped the emptied tile, so releasing the
+     * pen read freed memory (caught by AddressSanitizer). Undo must also bring
+     * the stroke and the tile back.
+     */
+    static bool testPartialEraseFreesEdgelessTile()
+    {
+        printf("  testPartialEraseFreesEdgelessTile... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        auto doc = Document::createNew("Edgeless partial", Document::Mode::Edgeless);
+        const int layerIndex = doc->edgelessActiveLayerIndex();
+        Page* tile = doc->getOrCreateTile(0, 0);
+        tile->layer(layerIndex)->addStroke(
+            eraserTestLine("only", QPointF(100, 100), QPointF(300, 100), 40, 4.0));
+        doc->markTileDirty({0, 0});
+
+        DocumentViewport vp;
+        vp.resize(1000, 700);
+        vp.setAttribute(Qt::WA_DontShowOnScreen, true);
+        vp.show();
+        QApplication::processEvents();
+        vp.setDocument(doc.get());
+        vp.setZoomLevel(1.0);
+        QApplication::processEvents();
+        vp.setCurrentTool(ToolType::Eraser);
+        vp.setEraserMode(DocumentViewport::EraserMode::Partial);
+        vp.setEraserSize(60.0);
+
+        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, QPointF(90, 100)));
+        for (int x = 100; x <= 320; x += 20)
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, QPointF(x, 100)));
+        if (doc->getTile(0, 0))
+            return fail("expected the emptied tile to be dropped mid-gesture");
+        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, QPointF(320, 100)));
+
+        if (!vp.canUndo())
+            return fail("the erase left no undo entry");
+        vp.undo();
+        Page* restored = doc->getTile(0, 0);
+        if (!restored || restored->layer(layerIndex)->strokeCount() != 1)
+            return fail("undo did not restore the stroke (and its tile)");
+        vp.redo();
+        if (doc->getTile(0, 0) && doc->getTile(0, 0)->layer(layerIndex)->strokeCount() != 0)
+            return fail("redo did not erase the stroke again");
+
+        printf("PASSED\n");
+        return true;
+    }
+
+    /**
+     * @brief Undo/redo of a partial erase restores draw order, not just strokes.
+     *
+     * replaceStroke() keeps a cut stroke at its place in the stack, but undo and
+     * redo used to re-append strokes, lifting them above everything drawn later.
+     * Both the disc eraser and the lasso must come back in the same order.
+     */
+    static bool testPartialEraseUndoKeepsDrawOrder()
+    {
+        printf("  testPartialEraseUndoKeepsDrawOrder... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        // Fragments get fresh ids, so describe order by what each stroke is.
+        auto kinds = [](const VectorLayer* layer) {
+            QString out;
+            for (const VectorStroke& s : layer->strokes())
+                out += (s.color == QColor(Qt::red)) ? 'A'
+                     : (s.color == QColor(Qt::blue)) ? 'B' : '?';
+            return out;
+        };
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool lasso = (mode == 1);
+            auto doc = Document::createNew("Partial order");
+            Page* page = doc->page(0);
+            VectorLayer* layer = page->activeLayer();
+            // A (red) is the bottom stroke, B (blue) was drawn later, on top.
+            layer->addStroke(eraserTestLine("A", QPointF(40, 200), QPointF(560, 200), 60, 8.0, Qt::red));
+            layer->addStroke(eraserTestLine("B", QPointF(300, 100), QPointF(300, 300), 60, 8.0, Qt::blue));
+
+            DocumentViewport vp;
+            eraserTestSetupPaged(vp, doc.get(), 700, 500, 1.0);
+            vp.setCurrentTool(ToolType::Eraser);
+            const QPointF o = vp.pagePosition(0);
+
+            if (!lasso) {
+                vp.setEraserMode(DocumentViewport::EraserMode::Partial);
+                vp.setEraserSize(15.0);
+                vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o + QPointF(120, 200)));
+                vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(130, 200)));
+                vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o + QPointF(130, 200)));
+            } else {
+                vp.setEraserMode(DocumentViewport::EraserMode::LassoPartial);
+                vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o + QPointF(100, 170)));
+                vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(140, 170)));
+                vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(140, 230)));
+                vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(100, 230)));
+                vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o + QPointF(100, 170)));
+            }
+
+            const QString afterErase = kinds(layer);
+            if (afterErase != "AAB")
+                return fail(qPrintable(QString("cut stroke left its slot: %1").arg(afterErase)));
+            vp.undo();
+            if (kinds(layer) != "AB")
+                return fail(qPrintable(QString("undo changed the draw order: %1").arg(kinds(layer))));
+            vp.redo();
+            if (kinds(layer) != "AAB")
+                return fail(qPrintable(QString("redo changed the draw order: %1").arg(kinds(layer))));
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+    /**
+     * @brief One eraser drag across two pages undoes into each page's own layer.
+     *
+     * Pages keep their own active layer, but the merged undo entry used the
+     * first action's layer index for every stroke.
+     */
+    static bool testEraserUndoAcrossPagesKeepsLayers()
+    {
+        printf("  testEraserUndoAcrossPagesKeepsLayers... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool partial = (mode == 1);
+            auto doc = Document::createNew("Cross-page eraser");
+            Page* p0 = doc->page(0);
+            Page* p1 = doc->addPage();
+            p1->addLayer("L2");
+            p1->activeLayerIndex = 1;
+            p0->layer(0)->addStroke(eraserTestLine("p0s", QPointF(100, 300), QPointF(300, 300), 40, 6.0));
+            p1->layer(1)->addStroke(eraserTestLine("p1s", QPointF(100, 300), QPointF(300, 300), 40, 6.0));
+
+            DocumentViewport vp;
+            eraserTestSetupPaged(vp, doc.get(), 900, 900, 0.4);
+            vp.setCurrentTool(ToolType::Eraser);
+            vp.setEraserMode(partial ? DocumentViewport::EraserMode::Partial
+                                     : DocumentViewport::EraserMode::Normal);
+            vp.setEraserSize(partial ? 40.0 : 20.0);
+            DocumentViewport::setEraserUndoGrouping(
+                DocumentViewport::EraserUndoGrouping::PerGesture);
+
+            const QPointF o0 = vp.pagePosition(0);
+            const QPointF o1 = vp.pagePosition(1);
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o0 + QPointF(200, 300)));
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o1 + QPointF(200, 300)));
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o1 + QPointF(200, 300)));
+
+            if (!vp.canUndo())
+                return fail("the drag left no undo entry");
+            vp.undo();
+            if (p0->layer(0)->strokeCount() < 1 || p1->layer(1)->strokeCount() < 1
+                || p1->layer(0)->strokeCount() != 0)
+                return fail("undo restored a stroke into the wrong layer");
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
+    /**
+     * @brief An eraser gesture that loses its release must not eat other undo
+     *        entries, and a pan between samples must not widen the sweep.
+     *
+     * - A pen undo entry recorded while an eraser gesture is open belongs on
+     *   the stack, not in the eraser's buffer.
+     * - Switching tool (or mode) mid-gesture closes the gesture as an undo
+     *   entry instead of leaving it open.
+     * - The sweep origin is kept in document space: scrolling between two
+     *   samples must not turn "where the pen was" into a different spot.
+     */
+    static bool testEraserGestureRobustness()
+    {
+        printf("  testEraserGestureRobustness... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+        DocumentViewport::setEraserUndoGrouping(DocumentViewport::EraserUndoGrouping::PerGesture);
+
+        // ---- Lost release, then a pen stroke ----
+        {
+            auto doc = Document::createNew("Lost release");
+            Page* page = doc->page(0);
+            page->layer(0)->addStroke(eraserTestLine("a", QPointF(100, 300), QPointF(300, 300), 40, 6.0));
+            DocumentViewport vp;
+            eraserTestSetupPaged(vp, doc.get(), 800, 700, 1.0);
+            vp.setCurrentTool(ToolType::Eraser);
+            vp.setEraserMode(DocumentViewport::EraserMode::Normal);
+            vp.setEraserSize(20.0);
+            const QPointF o0 = vp.pagePosition(0);
+
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o0 + QPointF(200, 300)));
+            if (page->layer(0)->strokeCount() != 0) return fail("setup: eraser did not remove the stroke");
+            // The release never comes; a pen stroke is recorded meanwhile.
+            vp.pushPageStrokeUndo(0, UndoAction::AddStroke,
+                                  eraserTestLine("pen", QPointF(10, 10), QPointF(60, 10), 5, 3.0), 0);
+            if (vp.m_undoStack.size() != 1)
+                return fail("the pen stroke's undo entry was swallowed by the eraser buffer");
+            vp.m_eraserTool->cancelGesture();
+            if (vp.m_undoStack.size() != 2)
+                return fail("cancelling the gesture should commit the erase as its own entry");
+        }
+
+        // ---- Tool switch mid-gesture ----
+        {
+            auto doc = Document::createNew("Tool switch");
+            Page* page = doc->page(0);
+            page->layer(0)->addStroke(eraserTestLine("a", QPointF(100, 300), QPointF(300, 300), 40, 6.0));
+            DocumentViewport vp;
+            eraserTestSetupPaged(vp, doc.get(), 800, 700, 1.0);
+            vp.setCurrentTool(ToolType::Eraser);
+            vp.setEraserMode(DocumentViewport::EraserMode::Partial);
+            vp.setEraserSize(40.0);
+            const QPointF o0 = vp.pagePosition(0);
+
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o0 + QPointF(200, 300)));
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o0 + QPointF(210, 300)));
+            vp.setCurrentTool(ToolType::Pen);
+            if (!vp.canUndo()) return fail("switching tool mid-gesture lost the erase");
+            vp.undo();
+            if (page->layer(0)->strokeCount() != 1) return fail("undo after tool switch did not restore the stroke");
+        }
+
+        // ---- Scroll between two samples ----
+        for (int mode = 0; mode < 2; ++mode) {
+            auto doc = Document::createNew("Scroll between samples");
+            Page* page = doc->page(0);
+            DocumentViewport vp;
+            eraserTestSetupPaged(vp, doc.get(), 800, 700, 1.0);
+            vp.setCurrentTool(ToolType::Eraser);
+            vp.setEraserMode(mode == 0 ? DocumentViewport::EraserMode::Normal
+                                       : DocumentViewport::EraserMode::Partial);
+            vp.setEraserSize(20.0);
+            const QPointF o0 = vp.pagePosition(0);
+            const QPointF a(300, 250);
+
+            const QPointF viewportA = vp.documentToViewport(o0 + a);
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o0 + a));
+            vp.scrollBy(QPointF(0, 120));
+            // Where the old viewport position points after the scroll: a sweep
+            // kept in viewport space would start here.
+            const QPointF stale = vp.viewportToDocument(viewportA) - o0;
+            if (QLineF(stale, a).length() < 80.0 || stale.y() < 20 || stale.y() > 700)
+                return fail("setup: the scroll did not move the old position far enough");
+            page->layer(0)->addStroke(eraserTestLine("bystander", stale - QPointF(0, 15),
+                                                     stale + QPointF(0, 15), 10, 6.0));
+
+            const PointerEvent move = eraserEventAt(vp, PointerEvent::Move, o0 + a + QPointF(8, 0));
+            if (!move.pageHit.valid()) return fail("setup: the move is not over the page");
+            vp.handlePointerEvent(move);
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o0 + a + QPointF(8, 0)));
+
+            if (page->layer(0)->strokeCount() != 1 ||
+                page->layer(0)->strokes().first().id != QLatin1String("bystander"))
+                return fail("a stroke the eraser never crossed was erased after a scroll");
+        }
+
+        printf("PASSED\n");
+        return true;
+    }
+
     static bool runUnitTests() {
+        // Many of these draw views that are never shown. A canvas with a surface
+        // of its own can't do that; Qt's GPU widget can.
+        if (!qEnvironmentVariableIsSet("SPEEDYNOTE_CANVAS_WINDOW")) {
+            qputenv("SPEEDYNOTE_CANVAS_WINDOW", "0");
+        }
         printf("\n=== DocumentViewport Unit Tests ===\n\n");
         
         int passed = 0;
@@ -5714,7 +7671,13 @@ public:
         runTest(testPageHitDetection, "testPageHitDetection");
         runTest(testVisiblePages, "testVisiblePages");
         runTest(testScrollFractions, "testScrollFractions");
-        runTest(testPdfCache, "testPdfCache");
+        runTest(testPdfTilesWithoutPdf, "testPdfTilesWithoutPdf");
+        runTest(testPageGapInvalidatesLayout, "testPageGapInvalidatesLayout");
+        runTest(testNearestCenterYMatchesFullScan, "testNearestCenterYMatchesFullScan");
+        runTest(testDeferredGesturesApplyExpectedView, "testDeferredGesturesApplyExpectedView");
+        runTest(testPdfTilesInViewport, "testPdfTilesInViewport");
+        runTest(testPdfTilesEdgeCases, "testPdfTilesEdgeCases");
+        runTest(testPdfTilesSharpOneToOne, "testPdfTilesSharpOneToOne");
         runTest(testPointerEvents, "testPointerEvents");
         runTest(testOffPagePanFromEmptySpace, "testOffPagePanFromEmptySpace");
         runTest(testInterruptedPointerGesture, "testInterruptedPointerGesture");
@@ -5757,6 +7720,21 @@ public:
         runTest(testGestureSnapshotExcludesChildren,
                 "testGestureSnapshotExcludesChildren");
         runTest(testPdfWarningState, "testPdfWarningState");
+        runTest(testEraserReachMatchesCursor, "testEraserReachMatchesCursor");
+        runTest(testEraserSweepClosesSamplingGap, "testEraserSweepClosesSamplingGap");
+        runTest(testEraserPartialRepaintMatchesFull, "testEraserPartialRepaintMatchesFull");
+        runTest(testFocusCachePatchHasNoSeam, "testFocusCachePatchHasNoSeam");
+        runTest(testEraserUndoIsOnePerGesture, "testEraserUndoIsOnePerGesture");
+        runTest(testLassoEraseRepaintsRemovedStrokes, "testLassoEraseRepaintsRemovedStrokes");
+        runTest(testPartialLassoEraseKeepsOutside, "testPartialLassoEraseKeepsOutside");
+
+        runTest(testPartialEraseFreesEdgelessTile, "testPartialEraseFreesEdgelessTile");
+        runTest(testPartialEraseUndoKeepsDrawOrder, "testPartialEraseUndoKeepsDrawOrder");
+        runTest(testEraserUndoAcrossPagesKeepsLayers, "testEraserUndoAcrossPagesKeepsLayers");
+        runTest(testPartialEraseDirtyHintIsLocalAndExact, "testPartialEraseDirtyHintIsLocalAndExact");
+        runTest(testPartialCutPositionsAndSlivers, "testPartialCutPositionsAndSlivers");
+        runTest(testEraserGestureRobustness, "testEraserGestureRobustness");
+
         runTest(testPdfPlaceholderPaper, "testPdfPlaceholderPaper");
         
         printf("\n=== Results: %d passed, %d failed ===\n\n", passed, failed);

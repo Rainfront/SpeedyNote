@@ -2,8 +2,10 @@
 
 #include <functional>               // Plan A2: std::function for outline walk
 #include "core/DocumentViewport.h"  // Phase 3.1: New viewport architecture
+#include "viewport/CanvasChoice.h"
 #include "core/Document.h"          // Phase 3.1: Document class
 #include "core/Page.h"              // Phase P.4.6: For thumbnail rendering
+#include "core/PageBackground.h"
 #include "layers/VectorLayer.h"     // Phase P.4.6: For thumbnail rendering
 #include <QPainter>                 // Phase P.4.6: For thumbnail rendering
 #include "ui/sidebars/LayerPanel.h" // Phase S1: Moved to sidebars folder
@@ -29,6 +31,7 @@
 #include "sharing/NotebookExporter.h" // Phase 1: Export notebooks as .snbx
 #include "ui/widgets/PdfSearchBar.h"  // PDF text search bar
 #include "pdf/PdfSearchEngine.h"      // PDF text search engine
+#include "pdf/PdfTileCache.h"         // R2: app-wide PDF tile cache
 #include "ocr/OcrWorker.h"            // OCR background worker
 #include "objects/OcrTextObject.h"     // OCR text objects (Phase 1D)
 #include "ui/subtoolbars/OcrSubToolbar.h"  // OCR subtoolbar
@@ -56,6 +59,7 @@
 #include "core/ToolType.h" // Include the header file where ToolType is defined
 #include "ui/SplitViewManager.h"
 #include "ui/TabManager.h"
+#include "ui/MenuPopup.h"
 #include "ui/TabBar.h"
 #include <QFileDialog>
 #include <QDateTime>
@@ -121,6 +125,36 @@
 
 #endif // Q_OS_ANDROID / Q_OS_IOS
 
+#ifdef Q_OS_HARMONY
+#include "harmony/HarmonyEnvironment.h"
+#include "harmony/HarmonyPdfImport.h"
+#endif
+
+#include "harmony/HarmonyWindowSwitch.h"
+
+// ============================================================================
+// Dialog options for .snb bundles
+// ============================================================================
+// HarmonyOS routes native file dialogs to the system DocumentViewPicker, which
+// is file-oriented: asked to save, it creates an empty regular file at the
+// chosen path and grants "secure access" to that one file. A .snb bundle is a
+// directory, so the save then fails on the very file the picker just created,
+// and Open cannot select a bundle at all. Qt's own widget dialog sidesteps both,
+// and ohos.permission.READ_WRITE_DOCUMENTS_DIRECTORY lets us create the
+// directory ourselves -- the arrangement HarmonyEnvironment probes for.
+//
+// Only bundle dialogs opt out. The PDF and plain-folder dialogs keep the native
+// picker, since those really do operate on one file or one folder, which is what
+// it is good at, and it grants access without needing any permission.
+static QFileDialog::Options bundleDialogOptions()
+{
+#ifdef Q_OS_HARMONY
+    return QFileDialog::DontUseNativeDialog;
+#else
+    return QFileDialog::Options();
+#endif
+}
+
 #ifdef Q_OS_MACOS
 #include "macos/MacPlatformHelper.h"
 #endif
@@ -149,7 +183,10 @@ QSharedMemory *MainWindow::sharedMemory = nullptr;
 // Always using new architecture now
 // bool MainWindow::s_useNewViewport = false;
 
-#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+// Desktop Linux only. Q_OS_LINUX is also defined on Android and HarmonyOS, and
+// neither wants this: the _exit(0) below would bypass the platform's own
+// shutdown, and there is no shared memory or peer socket to release there.
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID) && !defined(Q_OS_HARMONY)
 // Linux-specific signal handler for cleanup (not used on Android)
 void linuxSignalHandler(int signal) {
     Q_UNUSED(signal);
@@ -179,14 +216,30 @@ void setupLinuxSignalHandlers() {
 MainWindow::MainWindow(QWidget *parent) 
     : QMainWindow(parent), localServer(nullptr) {
 
+    // R2: create the app-wide PDF tile cache up front (cheap: no threads start
+    // until there is work), so the first notebook opened can already warm its
+    // PDF on the tile workers (PdfTileCache::warmUp, called by Document).
+    PdfTileCache::instance();
+
     // Initial fallback before widgets are wired; the canonical title comes
     // from updateWindowTitle() at the end of the ctor and on every active-
     // viewport / current-tab change thereafter.
     setWindowTitle(QStringLiteral("SpeedyNote"));
 
+    // Before anything can realise this window: on HarmonyOS it has to be a
+    // sub-window of the Launcher rather than an ability instance of its own, or
+    // the switch between the two becomes unrecoverable. Done here rather than at
+    // the four call sites that construct a MainWindow so that none of them can
+    // forget. A no-op off HarmonyOS.
+    HarmonyWindowSwitch::adoptAsLauncherSubWindow(this);
+
+    // Also before the native window exists: a GPU canvas only works in a window
+    // that was GPU-composited from the start.
+    CanvasSurface::prepareWindow(this);
+
     // Phase 3.1: Always using new DocumentViewport architecture
 
-#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID) && !defined(Q_OS_HARMONY)
     // Setup signal handlers for proper cleanup on Linux (not Android)
     setupLinuxSignalHandlers();
 #endif
@@ -528,11 +581,10 @@ MainWindow::MainWindow(QWidget *parent)
                     m_pagePanel->setDocument(nullptr);
                 }
                 
-                // THREAD SAFETY: Cancel and wait for all background PDF render threads
-                // before destroying the Document. The finished-signal handlers capture
-                // the viewport pointer and access its members, so they must complete
-                // before we clear the document.
-                vp->cancelAndWaitForBackgroundThreads();
+                // Drop this viewport's pending PDF tile work for the closing document.
+                // Nothing waits: tile results go to the app-wide PdfTileCache, never
+                // to the viewport, and workers open their own copy of the PDF.
+                vp->cancelPdfTileRequests();
                 
                 // Clear viewport's document pointer BEFORE deleting Document.
                 // This triggers cleanup of undo stacks and other document-related
@@ -709,7 +761,9 @@ MainWindow::MainWindow(QWidget *parent)
     QTimer::singleShot(500, this, [this]() {
         QInputMethod *inputMethod = QGuiApplication::inputMethod();
         if (inputMethod) {
+#ifndef Q_OS_ANDROID  // see setupUi(): show() on Android opens the soft keyboard
             inputMethod->show();
+#endif
             inputMethod->reset();
         }
     });
@@ -725,7 +779,16 @@ void MainWindow::setupUi() {
     // Ensure IME is properly enabled for the application
     QInputMethod *inputMethod = QGuiApplication::inputMethod();
     if (inputMethod) {
+#ifndef Q_OS_ANDROID
+        // Not on Android: there show() asks the system to open the soft keyboard
+        // with nothing to type into. The keyboard then queries Qt's input
+        // connection from the Android UI thread while this window gets its
+        // first GL surface, and Qt 6.10/6.11 abort on that ("Failed to acquire
+        // deadlock protector for QAndroidPlatformOpenGLWindow::eglSurface()
+        // while already locked by QAndroidInputContext::runOnQtThread()").
+        // Text fields still open the keyboard on focus (see eventFilter).
         inputMethod->show();
+#endif
         inputMethod->reset();
     }
     
@@ -3298,7 +3361,24 @@ void MainWindow::showPdfSourcesDialog(DocumentViewport* viewport)
     });
     connect(&dialog, &PdfSourcesDialog::sourcesChanged, this, [this, viewportGuard, doc]() {
         if (!viewportGuard || viewportGuard->document() != doc) return;
-        viewportGuard->notifyPdfChanged();
+        // Every tab/pane showing this document caches resolved PDF page refs
+        // and tiles of the old sources, not only the one that opened the dialog.
+        bool notifiedGuard = false;
+        if (m_splitViewManager) {
+            m_splitViewManager->forEachTabManager([doc, &viewportGuard, &notifiedGuard](
+                                                      TabManager* tm, SplitViewManager::Pane) {
+                for (int i = 0; i < tm->tabCount(); ++i) {
+                    DocumentViewport* vp = tm->viewportAt(i);
+                    if (vp && vp->document() == doc) {
+                        vp->notifyPdfChanged();
+                        notifiedGuard |= (vp == viewportGuard);
+                    }
+                }
+            });
+        }
+        if (!notifiedGuard) {
+            viewportGuard->notifyPdfChanged();
+        }
         updateOutlinePanelForDocument(doc);
         if (m_pagePanel) m_pagePanel->invalidateAllThumbnails();
         updatePdfSourceUi(viewportGuard);
@@ -3751,7 +3831,15 @@ bool MainWindow::saveNewDocumentWithDialog(Document* doc)
     QSettings saveSettings("SpeedyNote", "App");
     QString lastSaveDir = saveSettings.value("FileDialogs/lastSaveDirectory").toString();
     if (lastSaveDir.isEmpty() || !QDir(lastSaveDir).exists()) {
+#ifdef Q_OS_HARMONY
+        // Not QDir::homePath(): see HarmonyEnvironment::writableDocumentsRoot().
+        // It resolves to /storage/Users/<user> here, which is listable but not
+        // writable unless the user granted the Documents permission, so it would
+        // offer a default path that then fails to save.
+        lastSaveDir = HarmonyEnvironment::writableDocumentsRoot();
+#else
         lastSaveDir = QDir::homePath();
+#endif
     }
     QString defaultPath = lastSaveDir + "/" + defaultName + ".snb";
     
@@ -3759,7 +3847,9 @@ bool MainWindow::saveNewDocumentWithDialog(Document* doc)
         this,
         isEdgeless ? tr("Save Canvas") : tr("Save Document"),
         defaultPath,
-        tr("SpeedyNote Bundle (*.snb)")
+        tr("SpeedyNote Bundle (*.snb)"),
+        nullptr,
+        bundleDialogOptions()
     );
     
     if (filePath.isEmpty()) {
@@ -4018,7 +4108,11 @@ void MainWindow::loadDocument()
     QSettings openSettings("SpeedyNote", "App");
     QString lastOpenDir = openSettings.value("FileDialogs/lastOpenDirectory").toString();
     if (lastOpenDir.isEmpty() || !QDir(lastOpenDir).exists()) {
+#ifdef Q_OS_HARMONY
+        lastOpenDir = HarmonyEnvironment::writableDocumentsRoot();
+#else
         lastOpenDir = QDir::homePath();
+#endif
     }
     
     QString filter = tr("SpeedyNote Files (*.snb *.pdf);;SpeedyNote Bundle (*.snb);;PDF Documents (*.pdf);;All Files (*)");
@@ -4026,7 +4120,9 @@ void MainWindow::loadDocument()
         this,
         tr("Open Document"),
         lastOpenDir,
-        filter
+        filter,
+        nullptr,
+        bundleDialogOptions()
     );
     
     if (filePath.isEmpty()) {
@@ -4082,8 +4178,8 @@ bool MainWindow::appendPageToViewport(DocumentViewport* viewport)
              << "to document" << doc->name;
 #endif
 
-    // Invalidates the layout cache, repositions the add-page button and repaints.
-    viewport->notifyDocumentStructureChanged();
+    // Lays out the new last page, repositions the add-page button and repaints.
+    viewport->notifyDocumentStructureChanged(doc->pageCount() - 1);
 
     // Mark the owning tab, in whichever pane it lives. Resolving through the
     // active tab manager instead would mark the wrong tab when the request came
@@ -4182,7 +4278,7 @@ void MainWindow::insertPageInDocument()
 #endif
         
         // Notify viewport that document structure changed
-        viewport->notifyDocumentStructureChanged();
+        viewport->notifyDocumentStructureChanged(insertIndex);
         
         // Mark tab as modified
         int tabIndex = tabManager()->currentIndex();
@@ -4258,7 +4354,7 @@ void MainWindow::deletePageInDocument()
 #endif
     
     // Notify viewport that document structure changed
-    viewport->notifyDocumentStructureChanged();
+    viewport->notifyDocumentStructureChanged(currentPageIndex);
     
     // Navigate to appropriate page (stay at same index or go to last page)
     int newPage = qMin(currentPageIndex, doc->pageCount() - 1);
@@ -4581,6 +4677,9 @@ void MainWindow::addPagesFromPdf(const QString& filePath,
             settings.setValue(QStringLiteral("FileDialogs/lastOpenDirectory"),
                               QFileInfo(pdfPath).absolutePath());
         }
+#ifdef Q_OS_HARMONY
+        pdfPath = HarmonyPdfImport::ensureReachable(pdfPath);
+#endif
 #endif
     }
     if (pdfPath.isEmpty()) return;
@@ -4698,6 +4797,12 @@ void MainWindow::openPdfDocument(const QString &filePath)
         }
         
         pdfSettings.setValue("FileDialogs/lastOpenDirectory", QFileInfo(pdfPath).absolutePath());
+
+#ifdef Q_OS_HARMONY
+        // The picker's grant dies with the process, so a path from outside the
+        // sandbox has to be copied in before the notebook records it.
+        pdfPath = HarmonyPdfImport::ensureReachable(pdfPath);
+#endif
 #endif
     }
     
@@ -5410,7 +5515,7 @@ void MainWindow::applyBackgroundSettings(Page::BackgroundType type, const QColor
     for (int i = 0; i < doc->pageCount(); ++i) {
         Page* page = doc->page(i);
         if (page) {
-            // A PDF page draws only its raster: renderPage() takes the PDF branch
+            // A PDF page draws only its raster: the renderer takes the PDF branch
             // of the backgroundType switch and never reaches the grid/lines
             // pattern, and OCR snapping gates on backgroundIsGrid/backgroundIsLines,
             // which are both false here. So none of these settings apply to it,
@@ -7845,7 +7950,7 @@ void MainWindow::setupPagePanelActionBar()
 #ifdef SPEEDYNOTE_DEBUG
             qDebug() << "Page Panel: Page" << deleteIndex << "permanently deleted";
 #endif
-            vp->notifyDocumentStructureChanged();
+            vp->notifyDocumentStructureChanged(deleteIndex);
             
             // Navigate to appropriate page
             int newPage = qMin(deleteIndex, doc->pageCount() - 1);
@@ -8028,8 +8133,9 @@ void MainWindow::setupPagePanelConnections()
         if (DocumentViewport* vp = currentViewport()) {
             if (Document* doc = vp->document()) {
                 if (doc->movePage(fromIndex, toIndex)) {
-                    // Refresh the viewport after page reorder
-                    vp->update();
+                    // Pages between the two positions moved (and may differ
+                    // in size): relayout from the first of them and repaint.
+                    vp->notifyDocumentStructureChanged(qMin(fromIndex, toIndex));
                     
                     // Update page panel to reflect new order
                     if (m_pagePanel) {
@@ -8088,7 +8194,8 @@ void MainWindow::setupPagePanelConnections()
         }
         // deletePagesWithUndo() already refuses to delete every page and dedups.
         if (vp->deletePagesWithUndo(indices)) {
-            vp->notifyDocumentStructureChanged();
+            vp->notifyDocumentStructureChanged(
+                indices.isEmpty() ? 0 : *std::min_element(indices.cbegin(), indices.cend()));
             const int newPage = qBound(0, vp->currentPageIndex(), doc->pageCount() - 1);
             vp->scrollToPage(newPage);
             notifyPageStructureChanged(doc, newPage);
@@ -8153,13 +8260,17 @@ void MainWindow::preserveWindowState(QWidget* sourceWindow, bool isExistingWindo
         }
     } else {
         // For new windows, apply source window's state
-        if (sourceWindow->isMaximized()) {
+        const bool copyState = HarmonyWindowSwitch::copiesWindowState();
+        if (copyState && sourceWindow->isMaximized()) {
             showMaximized();
-        } else if (sourceWindow->isFullScreen()) {
+        } else if (copyState && sourceWindow->isFullScreen()) {
             showFullScreen();
         } else {
-            resize(sourceWindow->size());
-            move(sourceWindow->pos());
+            const QRect target = HarmonyWindowSwitch::targetGeometry(this, sourceWindow);
+            if (target.isValid()) {
+                resize(target.size());
+                move(target.topLeft());
+            }
             show();
         }
     }
@@ -8438,19 +8549,11 @@ QPixmap MainWindow::renderEdgelessThumbnail(Document* doc)
             Page* tile = doc->getTile(tx, ty);
             
             if (tile) {
-                Page::renderBackgroundPattern(
-                    painter, tileRect,
-                    tile->backgroundColor, tile->backgroundType,
-                    tile->gridColor, tile->gridSpacing, tile->lineSpacing,
-                    1.0  // No zoom compensation needed for static thumbnail
-                );
+                PageBackground::paintPaper(painter, tileRect, tile->backgroundColor,
+                                           PageBackground::Style::of(*tile), 1.0);
             } else {
-                Page::renderBackgroundPattern(
-                    painter, tileRect,
-                    doc->defaultBackgroundColor, doc->defaultBackgroundType,
-                    doc->defaultGridColor, doc->defaultGridSpacing, doc->defaultLineSpacing,
-                    1.0
-                );
+                PageBackground::paintPaper(painter, tileRect, doc->defaultBackgroundColor,
+                                           PageBackground::Style::ofNewPages(*doc), 1.0);
             }
         }
     }
@@ -8554,114 +8657,17 @@ void MainWindow::toggleLauncher() {
         return;
     }
     
-    // Animation duration in milliseconds
-    const int fadeDuration = 150;
-    
-    if (launcher->isVisible()) {
+    if (HarmonyWindowSwitch::launcherInFront(launcher)) {
         // ========== LAUNCHER → MAINWINDOW ==========
-        // Read Launcher state BEFORE we reset it below.
-        const bool launcherMaximized  = launcher->isMaximized();
-        const bool launcherFullScreen = launcher->isFullScreen();
-        const QPoint launcherPos  = launcher->pos();
-        const QSize  launcherSize = launcher->size();
-        
-        // Show MainWindow in the Launcher's window state.
-        // Reset stale native state on the hidden MainWindow (same reasoning
-        // as the Launcher reset in the other branch — QWidget skips the
-        // platform update for hidden widgets, but QWindow does not).
-        setWindowState(Qt::WindowNoState);
-        if (QWindow* win = windowHandle()) {
-            win->setWindowState(Qt::WindowNoState);
-        }
-        setWindowOpacity(0.0);
-        if (launcherMaximized) {
-            showMaximized();
-        } else if (launcherFullScreen) {
-            showFullScreen();
-        } else {
-            showNormal();
-            // Set geometry AFTER show so our move()/resize() has the final
-            // word.  On Windows, ShowWindow(SW_SHOWNORMAL) can adjust the
-            // position using stale placement data; applying geometry after
-            // the show overrides that.  The window is at opacity 0, so the
-            // brief intermediate position is invisible.
-            move(launcherPos);
-            resize(launcherSize);
-        }
-        raise();
-        activateWindow();
+        HarmonyWindowSwitch::switchTo(/*incoming*/this, /*outgoing*/launcher);
         
         // Sync fullscreen button with the actual window state
         if (m_navigationBar) {
             m_navigationBar->setFullscreenChecked(isFullScreen());
         }
-        
-        // Restore Launcher to normal windowed state BEFORE hiding.
-        // On Windows, hide() preserves the native window's fullscreen styling
-        // (no decorations, full-screen geometry).  Qt's setWindowState() on a
-        // *hidden* widget only updates the internal state variable — it skips
-        // the platform-level update because isVisible() is false.  That means
-        // a later showNormal() finds the native window still carrying stale
-        // fullscreen styles, producing a frameless or full-screen window.
-        // Transitioning while visible (behind MainWindow, opacity 0) forces the
-        // window manager to properly restore the window frame.
-        launcher->setWindowOpacity(0.0);
-        if (launcher->windowState() != Qt::WindowNoState) {
-            launcher->setWindowState(Qt::WindowNoState);
-        }
-        launcher->hide();
-        launcher->setWindowOpacity(1.0);  // Reset for next time
-        
-        // Fade MainWindow in
-        auto* fadeIn = new QPropertyAnimation(this, "windowOpacity");
-        fadeIn->setDuration(fadeDuration);
-        fadeIn->setStartValue(0.0);
-        fadeIn->setEndValue(1.0);
-        fadeIn->setEasingCurve(QEasingCurve::OutCubic);
-        fadeIn->start(QAbstractAnimation::DeleteWhenStopped);
-        
     } else {
         // ========== MAINWINDOW → LAUNCHER ==========
-        const bool srcMaximized  = isMaximized();
-        const bool srcFullScreen = isFullScreen();
-        const QPoint srcPos  = pos();
-        const QSize  srcSize = size();
-        
-        // Show Launcher in MainWindow's window state.
-        // Reset stale fullscreen/maximized state at BOTH the QWidget and
-        // QWindow level.  QWidget::setWindowState() on a hidden widget only
-        // updates the internal flag — it skips the platform update because
-        // isVisible() is false.  QWindow::setWindowState() has no such guard,
-        // so calling it on windowHandle() forces the native window to restore
-        // normal styling (decorations, geometry) even while hidden.
-        launcher->setWindowState(Qt::WindowNoState);
-        if (QWindow* win = launcher->windowHandle()) {
-            win->setWindowState(Qt::WindowNoState);
-        }
-        launcher->setWindowOpacity(0.0);
-        if (srcMaximized) {
-            launcher->showMaximized();
-        } else if (srcFullScreen) {
-            launcher->showFullScreen();
-        } else {
-            launcher->show();
-            launcher->move(srcPos);
-            launcher->resize(srcSize);
-        }
-        launcher->raise();
-        launcher->activateWindow();
-        
-        // Hide MainWindow immediately (no flicker since launcher is now on top)
-        hide();
-        setWindowOpacity(1.0);  // Reset for next time
-        
-        // Fade launcher in
-        auto* fadeIn = new QPropertyAnimation(launcher, "windowOpacity");
-        fadeIn->setDuration(fadeDuration);
-        fadeIn->setStartValue(0.0);
-        fadeIn->setEndValue(1.0);
-        fadeIn->setEasingCurve(QEasingCurve::OutCubic);
-        fadeIn->start(QAbstractAnimation::DeleteWhenStopped);
+        HarmonyWindowSwitch::switchTo(/*incoming*/launcher, /*outgoing*/this);
     }
 }
 
@@ -8698,12 +8704,10 @@ void MainWindow::showAddMenu() {
     
     // Position menu below the add button
     QWidget* addButton = m_navigationBar->addButton();
-    if (addButton) {
-        QPoint buttonPos = addButton->mapToGlobal(QPoint(0, addButton->height()));
-        menu.exec(buttonPos);
-    } else {
-        menu.exec(QCursor::pos());
-    }
+    const QPoint pos = addButton != nullptr
+        ? addButton->mapToGlobal(QPoint(0, addButton->height()))
+        : QCursor::pos();
+    execMenuAt(menu, pos);
 }
 
 void MainWindow::resizeEvent(QResizeEvent *event) {
@@ -8719,6 +8723,31 @@ void MainWindow::showEvent(QShowEvent *event) {
 #ifdef Q_OS_IOS
     QTimer::singleShot(0, []{ IOSPlatformHelper::disableEditMenuOverlay(); });
 #endif
+    if (CanvasChoice::takeCrashNotice()) {
+        QTimer::singleShot(0, this, &MainWindow::showCanvasCrashNotice);
+    }
+}
+
+/// Last time the program ended while the GPU canvas was starting.
+void MainWindow::showCanvasCrashNotice()
+{
+    auto *box = new QMessageBox(QMessageBox::Information, tr("Drawing without the GPU"),
+                                tr("SpeedyNote ended unexpectedly last time, just as it began to "
+                                   "draw with the graphics processor (GPU). It now uses the main "
+                                   "processor (CPU) instead, which works everywhere but can be "
+                                   "slower.\n\n"
+                                   "You can change this in Settings, under Tools."),
+                                QMessageBox::Ok, this);
+    QPushButton *again = box->addButton(tr("Try again at the next start"), QMessageBox::ActionRole);
+    // Not the button's own signal: it is silent where the system draws the dialog
+    connect(box, &QMessageBox::buttonClicked, box, [again](QAbstractButton *clicked) {
+        if (clicked == again) {
+            CanvasChoice::tryGpuAgain();
+        }
+    });
+    box->setDefaultButton(QMessageBox::Ok);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->open();
 }
 
 
@@ -9482,8 +9511,28 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
 bool MainWindow::isInstanceRunning()
 {
-#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
-    // Android/iOS handle app lifecycle differently - always return false
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS) || defined(Q_OS_HARMONY)
+    // Android/iOS/HarmonyOS handle app lifecycle differently - always return false.
+    //
+    // On HarmonyOS this is not merely unnecessary but actively fatal, and it must
+    // stay that way. The ability framework already guarantees one instance per
+    // bundle, while the desktop mechanism below locks the app out permanently
+    // after its first run:
+    //
+    //   - Qt for HarmonyOS backs QSharedMemory with POSIX shm, not System V
+    //     (nativeIpcKey reads "posix:/qipc_sharedmemory_SpeedyNoteSingleInstance...").
+    //   - A POSIX shm object outlives its creator until someone calls shm_unlink.
+    //     When the ability framework tears the process down, nothing does, so the
+    //     object leaks and every later create() returns AlreadyExists.
+    //   - The stale-segment recovery below cannot clear it: attach()/detach() only
+    //     unlinks in the creating process, and the last-resort cleanup shells out
+    //     to ipcs/ipcrm, which do not exist on HarmonyOS and are System V tools
+    //     that could not touch a POSIX object anyway.
+    //   - Unlike the macOS path, the Linux path has no "assume we are alone"
+    //     fallback, so it falls through to return true. main() then exits 0 before
+    //     the event loop, the ability is destroyed, and because it is a clean exit
+    //     there is no crash and no faultlog -- just an app that silently refuses
+    //     to start until the device reboots.
     return false;
 #else
     if (!sharedMemory) {
@@ -9605,7 +9654,9 @@ bool MainWindow::sendToExistingInstance(const QString &filePath)
 
 void MainWindow::setupSingleInstanceServer()
 {
-#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS) || defined(Q_OS_HARMONY)
+    // No counterpart to isInstanceRunning() on these platforms, so there is
+    // nothing for the peer socket to serve.
     return;
 #else
     localServer = new QLocalServer(this);
@@ -9701,7 +9752,9 @@ void MainWindow::cleanupSharedResources()
     QLocalServer::removeServer("SpeedyNote_SingleInstance");
 #endif
     
-#ifdef Q_OS_LINUX
+// Not on HarmonyOS: ipcs/ipcrm are absent there, and its QSharedMemory is POSIX
+// rather than System V, so this would be a pointless subprocess at every exit.
+#if defined(Q_OS_LINUX) && !defined(Q_OS_HARMONY)
     // On Linux, try to clean up stale shared memory segments
     // Use system() instead of QProcess to avoid Qt dependencies in cleanup
     int ret = system("ipcs -m | grep $(whoami) | awk '/SpeedyNote/{print $2}' | xargs -r ipcrm -m 2>/dev/null");
@@ -9927,6 +9980,10 @@ bool MainWindow::switchToDocument(const QString& bundlePath)
 
 void MainWindow::bringToFront()
 {
+    // The canonical "MainWindow comes forward" entry point, so it is where the
+    // switch direction is recorded for the paths that do not call switchTo().
+    HarmonyWindowSwitch::setLauncherInFront(false);
+
     // Phase P.4.5: Fade in if window was hidden
     bool wasHidden = !isVisible();
     
